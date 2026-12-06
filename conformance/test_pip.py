@@ -88,7 +88,7 @@ class Pip(unittest.TestCase):
 
     def test_fallbacks_ship_and_pass_check(self):
         pkg = next(self.venv.glob("lib/python*/site-packages/aether"))
-        for d in ("fallback/agent/claude-code", "fallback/preview/text-preview"):
+        for d in ("fallback/agent/claude-code", "fallback/agent/gemini", "fallback/preview/text-preview"):
             r = self.run_aether("check", str(pkg / d))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

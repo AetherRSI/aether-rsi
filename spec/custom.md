@@ -15,7 +15,7 @@ The core does only three things. Everything else is an extension.
 | Core | What it does |
 |:--|:--|
 | 💬 Messages | Composer with quote chips (`@1`, `@2`…; every quote taken puts its `@n` where the composer's cursor was, and “Clear all” drops them at once when there are two or more), a queue that runs one task per session ―― every session's first waiting task starts at once, the next one of a busy session waits (▾ priority send · ⚡ parallel send: a new task of its own that starts now instead of waiting · agent), live steps, ↪ quote / inject, ⏹ stop. A message still waiting can be quoted (📎: what you send is added to it, its quotes numbered after its own), edited (✎: ③ gets it back, sending rewrites it in place) or sent in parallel (⚡: it leaves its busy session for a new task of its own and starts now), and dragged up or down among its session's waiting ones in 📋 Tasks to change the order it runs in (a finger holds it first · Alt+↑/↓); once it runs, 📎 injects and ✎ changes nothing. A bubble shows these as icons only (📎 ✎ ⚡ ⏹). An image pasted into the composer (Cmd+V) becomes a quote “🖼 Pasted image n” with a thumbnail, its @n at the cursor: the file is kept outside the workspace (`~/.aether-rsi/paste/`), ✕ removes it, and anything 3 days old (or past 200 MB) is swept unless a waiting or running message still quotes it. The Claude Code agent hands it over as an image block. When a message (or ⚡) quotes a file or folder that another session's running job is editing, the shell asks before it is sent (⚠ Another task is editing this now · Send anyway / Cancel · a new message can also Queue after it: it waits in that task's queue and runs after the edit) |
-| 📋 Tasks | Above the conversation, with a line you can drag. 🧭 All is the icon left of ✕ in its heading (every task's messages; it stays there when the list is folded). Below, three sections. 🔄 In progress: what runs and what waits (numbered within its session), bundled by session ―― a task's `ref` up to `#` (e.g. `sim-viewer/sessions/12`, set by an app through `POST /api/tasks`), or the task's own conversation when it has no ref; a session with a queue gets a heading, one with nothing waiting is a single row with its name before the text. 👀 To review: the tasks whose jobs all ended and that nobody marked done (how its last job ended is an icon: done, failed, stopped ―― the word is its tooltip); A task whose last reply asks you something (a question, a choice to make, “tell me…” at its end: `asks` in `GET /api/tasks`) comes first, as an amber spinner that turns and halts, again and again, beside a chat icon ―― alive but held until you answer in ③. the check button at the end of a row closes that one task (marks it done; a session's row: its newest task, the next one takes the row) and, when it was the open one, opens the row that took its place; the double check in its heading marks them all done. ✅ Done: the tasks marked done (`status: "done"`; sending to one again brings it back to 🔄). In 👀 and ✅ a session is one row (its newest task), its count (▸ n) lists the rest; a task whose thread holds 2 or more messages has a ▸ at its left, which lists them under the row (each instruction, how it ended, when ―― click one to scroll the conversation to it); newest first, 20 at a time (… more for the rest). The header counts what is in progress, waiting for you and to review; a row shows `@n` as the chip of what it quotes and ends in …, a menu of what its job can do: 📎 Quote, and ⏹ Stop while it runs, or ✎ Edit, ⚡ Parallel send, ⏹ Stop while it waits; a row of 👀 adds ✓ Mark done, of ✅ ↩ Back to review (a session's row: all of its tasks in that section). This is the only place to switch the conversation (there is no breadcrumb over it). Click a row to open its conversation below; ✕ folds the list to one line and ▾ opens it again. Each message belongs to a task; one task = one agent conversation |
+| 📋 Tasks | Above the conversation, with a line you can drag. 🧭 All is the icon left of ✕ in its heading (every task's messages; it stays there when the list is folded). Below, three sections. 🔄 In progress: what runs and what waits (numbered within its session), bundled by session ―― a task's `ref` up to `#` (e.g. `sim-viewer/sessions/12`, set by an app through `POST /api/tasks`), or the task's own conversation when it has no ref; a session with a queue gets a heading, one with nothing waiting is a single row with its name before the text. 👀 To review: the tasks whose jobs all ended and that nobody marked done (how its last job ended is an icon: done, failed, stopped ―― the word is its tooltip); A task whose last reply asks you something (a question, a choice to make, “tell me…” at its end: `asks` in `GET /api/tasks`) comes first, as an amber spinner that turns and halts, again and again, beside a chat icon ―― alive but held until you answer in ③. the 👍 Good and 👎 Bad buttons at the head of a row close that one task with the person's verdict (marks it done, `outcome` `good` / `bad`, kept in `GET /api/marks`; a session's row: its newest task, the next one takes the row) and, when it was the open one, opens the row that took its place; the double check in its heading marks them all done. ✅ Done: the tasks marked done (`status: "done"`; sending to one again brings it back to 🔄). In 👀 and ✅ a session is one row (its newest task), its count (▸ n) lists the rest; a task whose thread holds 2 or more messages has a ▸ at its left, which lists them under the row (each instruction, how it ended, when ―― click one to scroll the conversation to it); newest first, 20 at a time (… more for the rest). The header counts what is in progress, waiting for you and to review; a row shows `@n` as the chip of what it quotes and ends in …, a menu of what its job can do: 📎 Quote, and ⏹ Stop while it runs, or ✎ Edit, ⚡ Parallel send, ⏹ Stop while it waits; a row of 👀 adds 👍 Good, 👎 Bad and Duplicate (not counted), of ✅ ↩ Back to review (a row of ✅ shows its verdict) (a session's row: all of its tasks in that section). This is the only place to switch the conversation (there is no breadcrumb over it). Click a row to open its conversation below; ✕ folds the list to one line and ▾ opens it again. Each message belongs to a task; one task = one agent conversation |
 | 📂 Files | The panel on the right. An explorer of the workspace (keyboard, resizable). Files open in a preview extension; clicking a folder that is an app runs it (📁 Contents shows its files). Drop files or folders from the desktop on it to add them (a taken name becomes “name (2)”, nothing is replaced). ⌘/Ctrl + click or Shift + click / Shift + ↑↓ picks several rows; 📎 n in its header (or Enter) quotes them all in ③ |
 
 Python 3.9+ standard library only. No build step, no dependencies.
@@ -40,7 +40,7 @@ aether --no-init                   # never ask: the page asks for a folder. Same
 
 The question comes only when no workspace is saved, `--workspace` is not given and both stdin and stdout are a terminal (CI and pipes are
 never asked). Y copies the SampleProject and saves it as the workspace, the way the page's form does; nothing is ever replaced. n leaves
-it to the page, as before. Claude Code and the plain-text preview come with the core (`aether/fallback/`), so the sample does not copy them.
+it to the page, as before. The Gemini (AI Studio) and Claude Code agents and the plain-text preview come with the core (`aether/fallback/`), so the sample does not copy them.
 
 `--reload` watches `aether/*.py`. On a save it waits until the files settle, checks that they compile and import in a fresh
 interpreter (if not, the old code keeps serving and the log says why), then replaces itself with the same command (same pid and port)
@@ -68,12 +68,15 @@ Copy `settings.example.json` to `settings.json` beside it (git ignores it; a pip
 
 | Key | What it does |
 |:--|:--|
-| `extensions` | Folders of extensions read whatever the workspace is (after its own `extensions/`), so switching the workspace keeps your agents |
+| `extensions` | Folders, or Git repositories, of extensions read whatever the workspace is. A repository — `"https://host/owner/repo.git#branch"`, `"git@host:owner/repo.git"` or `{"repo", "branch"?, "path"?, "writable"?, "github"? \| "token_env"? \| "token_file"?}` — is cloned into `<data>/repos/<owner>-<repo>` (read-only, protected from agents while the core is locked) or, with `"writable": true`, into `<workspace>/extensions/<owner>-<repo>` (visible in 📂 Files and editable in the workspace; apps inside it open directly from the tree) and pulled (`--ff-only`) at each start and with ⚙ Settings › Extensions › Sync, beside the requests, never in them; its `path`, else its `extensions/`, else its top is read. Private: `git@` uses this machine's SSH keys; `token_env` (an environment variable) or `token_file` (a file; a token pasted in ⚙ is kept as `<data>/keys/<name>.token`) or `github` (an account signed in with ⚙ › Sign in with GitHub: GitHub Device Flow, no client secret; without a Client ID of your own, the AetherRSI GitHub App on github.com: the repositories it is installed on, as far as the person may; the token kept in `<data>/keys/<account>.gh` and refreshed) goes to git as an `Authorization` header for that command only, never in the URL or the clone's `.git/config`, and is never given to agents. git never prompts. Commits made in a clone and not pushed are kept on top of what is pulled (rebase; on a conflict nothing is pulled). ⚙ › Push (the person only, never an agent) commits what changed in the clone and pushes its branch with the same credentials: write access is the repository's to grant (a read-only sign-in or token is refused by the host). Push refuses files that look like secrets (`.env*` but `.env.example`, `credentials*.json`, service account keys, `*.pem` `*.key` `*.token`, `id_rsa`…): nothing stays staged, the person keeps them out with `.gitignore`. ⚙ › New repo (the person only; `POST /api/settings/create`) asks GitHub for a new, empty repository for a signed-in account (or an organization), private unless unticked, lists it as `{"repo", "github", "writable": true}`, clones it into `<workspace>/extensions/<owner>-<repo>`, copies a workspace folder in (not one that is a Git repository already) and pushes it as the first commit; "Move it" removes the original only after the push. The token must be allowed to create repositories: the AetherRSI GitHub App with Administration (write), installed on the owner with All repositories (so a repository it makes is one it can then push to), or an OAuth App with the `repo` scope; otherwise GitHub's refusal is said with what to change. With a URL instead (an existing repository), a workspace folder that is a clone of it already is listed where it is (`"folder": "<workspace-relative>"`, writable only; nothing copied), any other folder is copied into its clone in extensions/ and pushed. A listed repository's row switches it read-only ⇄ writable (`POST /api/settings/place`): its clone moves between `<data>/repos/` and `<workspace>/extensions/` as it is, changes not pushed with it. A folder linked to a repository it is not a clone of (one in the list already, or added now; a clone of its own with no or another remote too, its `.git` left out) is copied into the clone's sub folder (`sub`, "" its top) and pushed, and stays where it is, remembered in the entry as `"mirror": [{"from": "<workspace-relative>", "to": "<sub>"}]`: its ⬇ ▾ Push copies it again (under a sub folder, files gone from it go from the repository too) and pushes; Pull refuses while it has changes not pushed, else pulls and copies back only what changed under the sub folder (`POST /api/settings/mirror`). What is copied is what git would keep there (its `.gitignore`), never `.git`, venvs, caches or its past data (aether.json `history`). An app's ⬇ ▾ has Push and Pull: they act on the listed writable repository whose clone holds the app's folder (`GET /api/settings/where`); with none, ⚙ › Extensions opens New repo with the folder in (and its own remote, when it is a clone; else the listed repositories offered, an empty one first) ―― after the GitHub sign-in when there is none. Every `AETHER_REPO_CHECK` minutes (default 15, 0: never) the core runs `git fetch` on each clone and counts the commits it does not have yet: ⚙ and its Extensions tab show the count (↓, red), each row says it, and Sync pulls them (`GET /api/poll` `ext_updates`, `POST /api/settings/check` now); what waits to go out ―― commits not pushed, changes not committed ―― shows as ↑ (blue, `ext_outgoing`) until Push |
+| `agents` | `{"<id>": {"off"?: true, "env"?: {…}, "variants"?: [{"id", "label", "env"}]}}` per agent on this machine: `off` leaves it out of Send ▾, `env` goes to each of its tasks, `variants` are added to the manifest's (the same `id` wins) ([agent.md §1](agent.md#1-manifest-fields)). The core's own names (`AETHER_WORKSPACE_TRUSTED`, `AETHER_SECRETS`, `AETHER_TOKEN`…) are refused |
+| `previews` | `{"<id>": {"off": true}}`: no file opens with it; the next preview that matches does |
 | `vertex` | `credentials` (path of the service-account key), `project`, `region`. Every agent gets them as `GOOGLE_APPLICATION_CREDENTIALS`, `ANTHROPIC_VERTEX_PROJECT_ID` / `GOOGLE_CLOUD_PROJECT`, `CLOUD_ML_REGION` / `GOOGLE_CLOUD_LOCATION`, plus `CLAUDE_CODE_USE_VERTEX=1` and `GOOGLE_GENAI_USE_VERTEXAI=true`, even when the core was not started from your shell |
 | `env` | More environment for agents (wins over `vertex`) |
 | `allow_remote` | `true` lets other machines connect. Default `false`: only this one (a proxy in front, such as code-server or a tunnel, runs here too) |
 | `hosts` | More names the page may be opened by, for a proxy in front (e.g. `["code.example.com"]`, or `".example.com"` for a domain and every name under it; also `AETHER_HOSTS=a,b`). Google Cloud Shell's web preview (`<port>-$WEB_HOST`) passes without it. IP addresses and `localhost` always pass; any other Host or Origin gets 403, so a site whose name was rebound to 127.0.0.1 cannot reach the core |
 
+⚙ Settings in the shell (the gear in 📂 Files) writes `extensions`, `agents`, `previews` and `vertex` for the person, one menu entry each.
 The core reads it again when it changes. Only the key's path is passed, never its contents. A bad entry is skipped and shown as an error
 (`/api/info` `errors`); while the core is locked, agents may not write the file (it is in `protect`). What agents receive from it: [agent.md §4.1](agent.md#41-environment).
 
@@ -90,11 +93,12 @@ pages run in sandboxed iframes and agents run as separate processes.
 
 Install with `git clone` into `<workspace>/extensions/` (or `~/.aether-rsi/extensions/`), directly or under a group folder such as `preview/` or `agent/`;
 remove by deleting the folder, reload the page. Check one with `python3 -m aether check <folder>`: an extension conforms when it reports no problems.
-Spares ship in `aether/fallback/` (the `claude-code` agent and the `text-preview` preview): each is used only when no folder has an extension with its id,
-so a workspace without `extensions/` still has an agent and still shows files. The `claude-code` spare is for Vertex AI only and needs
-`settings.json` `vertex` with the path of a key ([its README](../aether/fallback/agent/claude-code/README.md)).
-The sample extensions (md, json, pptx and text previews; echo-agent, claude-code, gemini-argon) live outside this checkout:
-copy them into a workspace's `extensions/`, or list their folder in `settings.json` `extensions` to have them everywhere.
+Spares ship in `aether/fallback/` (the `gemini` and `claude-code` agents and the `text-preview` preview): each is used only when no folder has an extension with its id,
+so a workspace without `extensions/` still has an agent and still shows files. The `gemini` spare needs only `GEMINI_API_KEY` (a free key
+from Google AI Studio works; the free tier serves `gemini-3.8-flash`, a light model: [its README](../aether/fallback/agent/gemini/README.md)).
+The `claude-code` spare is for Vertex AI only and needs `settings.json` `vertex` with the path of a key ([its README](../aether/fallback/agent/claude-code/README.md)).
+The SampleProject (`aether init`) carries an agent (echo-agent) and a preview (json-preview) to start from:
+copy extensions into a workspace's `extensions/`, or list their folder in `settings.json` `extensions` to have them everywhere.
 
 ## 1. Manifest
 
@@ -107,13 +111,13 @@ Fields every kind has:
 | Field | Rule |
 |:--|:--|
 | `aether` | Protocol version. In 0.x the minor must equal the core's. From 1.0: same major, minor not newer than the core |
-| `kind` | `preview`, `agent` or `app` |
+| `kind` | `preview`, `agent` or `app`. The core carries no model: a task's heading and the check that a message belongs to its task are the agent's ([agent.md §4](agent.md#4-agents)) |
 | `id` | `name` or `author.name`, each part `[a-z0-9][a-z0-9-]{0,39}`. Use `author.name` for anything you share (§2.1). First one found wins; later duplicates are reported and skipped |
 | `label` | What the UI shows |
 
 The fields of each kind: [preview.md §1](preview.md#1-manifest-fields) (`entry`, `match`, `binary`, `render`) ·
 [agent.md §1](agent.md#1-manifest-fields) (`command`, `inject`, `audio`, `dispatch`, `guard`, `icon`) ·
-[app.md §1](app.md#1-manifest-fields) (`entry`, `url`, `agent_rules`, `ports`, `history`).
+[app.md §1](app.md#1-manifest-fields) (`entry`, `url`, `agent_rules`, `ports`, `history`, `run`, `start`).
 
 Unknown fields are ignored. A folder whose manifest breaks a rule is skipped and listed in `/api/info` `errors`.
 
@@ -124,7 +128,7 @@ Unknown fields are ignored. A folder whose manifest breaks a rule is skipped and
 | preview, agent | `<workspace>/extensions/` and `<data>/extensions/` (data defaults to `~/.aether-rsi`), as `<folder>/` or one level down as `<group>/<folder>/`. A group is a folder without `aether.json`. A group named after a kind (`preview/`, `agent/`, `app/`) only holds that kind |
 | app | any folder of the workspace's file tree |
 | preview, agent (machine) | the folders listed in `settings.json` `extensions` (this machine's settings, see [agent.md §4.1](agent.md#41-environment)), read after the workspace's `extensions/` and before `<data>/extensions/`, whatever the workspace is. A folder listed twice is read once |
-| spare | `aether/fallback/` inside the core, read last. A spare only fills an `id` neither folder above has (a workspace without `extensions/` still gets the `claude-code` agent and the `text-preview` preview); when the workspace has the same `id`, the spare is skipped quietly. `/api/info` marks it `"spare": true` |
+| spare | `aether/fallback/` inside the core, read last. A spare only fills an `id` neither folder above has (a workspace without `extensions/` still gets the `gemini` and `claude-code` agents and the `text-preview` preview); when the workspace has the same `id`, the spare is skipped quietly. `/api/info` marks it `"spare": true` |
 
 Install = `git clone` into one of these folders. Uninstall = delete the folder. The core rescans when the folder or a group changes.
 
@@ -137,8 +141,8 @@ Extensions written by different people must run side by side on anyone's machine
 | Pages | Never: each page is its own sandboxed frame with an opaque origin (no shared DOM, cookies or storage) |
 | Apps | Never: an app is identified by its folder, not by its `id` |
 | `id` | Share with `author.name` (e.g. `ada.md-preview`). On a clash the first found wins (workspace, then data, folders in name order) and the other is listed in `/api/info` `errors` with the folder that took the id |
-| A file type (two previews match `.md`) | **The person picks.** The shell offers "open with" when more than one preview matches and stores the pick in `<data>/config.json` `open_with` (`{".md": "ada.md-preview"}`). Without a pick, the first found opens |
-| Shared settings (`agent`, `open_with`, `favorites`) | Only the person changes them, through the shell (`POST /api/config`). Extensions cannot: pages have no access to the API, and agents get the data folder in `protect` while the core is locked. `core_locked` is not writable through the API at all |
+| A file type (two previews match `.md`) | The longest ending claimed wins (`.plan.md` before `.md`). Between previews of the same ending **the person picks.** The shell offers "open with" when more than one preview matches and stores the pick in `<data>/config.json` `open_with` (`{".md": "ada.md-preview"}`). Without a pick, the first found opens |
+| Shared settings (`agent`, `open_with`, `favorites`, `grants`, `title`: the project's name in the header, empty = “Your project name”) | Only the person changes them, through the shell (`POST /api/config`; `grant` also refuses an agent's job, as `/api/trust` does). Extensions cannot: pages have no access to the API, and agents get the data folder in `protect` while the core is locked. `core_locked` is not writable through the API at all |
 | ★ Favorites in the explorer | Kept by the core in `<data>/config.json` `favorites` (`{"<workspace path>": [{"path", "dir"}]}`), so every device that opens the shell sees the same stars. The shell turns one star at a time (`POST /api/config` `{favorite: {path, dir, on}}`, at most 200 per workspace) so a device that loaded earlier cannot drop stars added since. Open folders and pane widths stay per browser |
 
 ## 3. Pages (preview and app)
@@ -167,13 +171,17 @@ Messages are `postMessage` objects `{aether: "0.1", type, ...}`. The core accept
 | page → core | `quote.add` | `label`, `text` | Add a quote chip to the composer. The person sends it |
 | page → core | `send` | `text` | Put text in the composer. **Not sent**: sending is always the person's click |
 | page → core | `task.open` | `id` | Open a task's conversation |
-| page → core | `read` | `id`, `path` | Read a text file inside the extension's own folder (an app's folder, or a preview's `x/<id>/`) |
+| page → core | `job.open` | `id`, `job` | Open a job's message in its task conversation if it exists on this machine; `reply` has `found` (boolean) |
+| page → core | `task.run` | `id`, `text`, `label?`, `quote?` | Apps with `run: true` in the manifest (and previews with it that the person allowed, [preview.md §1.1](preview.md#11-asking-for-more-the-person-allows-it-per-file)), on the person's click: `text` starts now as a new task (its own session, beside the others), the app quoted (`label`, `quote`) with its `agent_rules`. The usual approval step first; `reply` has `task` and `job` (none when the person declined) |
+| page → core | `read` | `id`, `path`, `near?` | Read a text file inside the extension's own folder (an app's folder, or a preview's `x/<id>/`). `near: true`: beside the open file, for a preview with `near` that the person allowed |
 | page → core | `render` | `id`, `force?`, `wait?`, `page?`, `width?` | Previews with `render` in the manifest: the pages of the open file ([preview.md §3.2](preview.md#32-pages-drawn-by-a-program-render)) |
 | page → core | `file.open` | `id`, `path`, `hash?` | Follow a link: `path` is in the data folder (the page resolves a relative link against `open.path`). The core opens it and keeps ← → history; `reply` says whether it exists |
-| page → core | `fetch` | `id`, `url`, `method?`, `body?`, `contentType?` | Apps: a server on this machine, one of the manifest's `ports` ([app.md](app.md#fetch-a-server-on-this-machine-ports)) |
+| page → core | `fetch` | `id`, `url`, `method?`, `body?`, `contentType?` | Apps (and previews the person allowed): a server on this machine, one of the manifest's `ports` ([app.md](app.md#fetch-a-server-on-this-machine-ports)) |
+| page → core | `image` | `id`, `path` | Previews: a picture (png, jpg, gif, webp, svg…) in the data folder that the open file links; `reply` has `data` (an ArrayBuffer) and `contentType`. Through a cookie-authenticated relay the frame's own `<img>` carries no cookie |
 | page → core | `url.open` | `url` | Open an `http(s)`/`mailto` link in a new tab (the frame has no `allow-popups`) |
 | page → core | `scroll` | `top` | Where the page is scrolled, so ← → can come back to it |
 | page → core | `download` | `name?`, `data?`, `mime?` | Download the shown file (the frame itself cannot) ―― or, with `data` (an ArrayBuffer, transferred), those bytes as `name` (a video the page encoded…) |
+| page → core | `export` | `id`, `name`, `data`, `mime?` | Apps only: save `data` (an ArrayBuffer, transferred) under `<workspace>/extensions/outputs/<app-id>/` without overwriting existing files; `reply` has `path` |
 | page → core | `state` | `value` | Remember a small JSON value (≤ 4 KB) for this extension in this browser |
 | page → core | `bar` | `items` | Put the page's own controls in the shell's bar (§3.1). Replaces what the page put before; `[]` clears |
 | core → page | `bar` | `id`, `value` | A control of the page was clicked (`value` = the picked option, or `""`) |
@@ -181,13 +189,13 @@ Messages are `postMessage` objects `{aether: "0.1", type, ...}`. The core accept
 | page → core | `fullscreen` | `on: false` | End that full screen (the frame cannot: the full-screen element is in the shell's document) |
 
 `aether-sdk.js` wraps them: `aether.on("open", …)`, `aether.quote(label, text)`, `aether.send(text)`, `aether.read(path)`,
-`aether.bar(items)`, `aether.download()`, `aether.render()`, `aether.fetch(url)`… (examples in [preview.md](preview.md) and [app.md](app.md)).
+`aether.bar(items)`, `aether.download()`, `aether.render()`, `aether.image(path)`, `aether.fetch(url)`… (examples in [preview.md](preview.md) and [app.md](app.md)).
 A page prints in place (`window.print()` with an `@media print` copy): a sandboxed page cannot open a child frame to print from.
 
 #### 3.1 The bar
 
 The bar above the page belongs to the core: the path, ← →, “open with”, 📎 quote and 🔄 reload are always there and a page cannot
-hide or relabel them. Next to them, the page that is open (a preview or an app) may put **its own controls** with `bar`:
+hide or relabel them. ← → follow the links a page opens (`file.open`) and the rows picked in an open folder: a file opened from a folder comes back to it. Next to them, the page that is open (a preview or an app) may put **its own controls** with `bar`:
 
 ```json
 { "type": "bar", "items": [
@@ -201,6 +209,7 @@ hide or relabel them. Next to them, the page that is open (a preview or an app) 
 - An option is `{value, label, icon?, title?, full?}` (`title` shows under the label in the menu) or `{head}`, a heading line that cannot be picked
 - `icon` (item or option): the name of a Material icon the shell has (`aether-icons.js`), drawn in one colour before the label. An empty label leaves
   the icon alone, named by `title`. A label that starts with an emoji the shell knows ("⬇ Download") is drawn the same way (older pages)
+- `pressed: true | false` (item): a toggle, drawn pressed or not (`aria-pressed`); leave it out for a plain button
 - `full: true` (on the item, or on one option, which wins): the core puts the frame in full screen **before** sending `bar`
   (a click in the shell does not activate the frame, so the page could not). A print / PDF option leaves `full` off
 - Text only (labels and titles are set as text, never HTML). At most 6 items, 12 options each, labels up to 24 characters; the rest is dropped
@@ -210,8 +219,9 @@ hide or relabel them. Next to them, the page that is open (a preview or an app) 
 
 - **The core is locked** (§6). The file tree cannot leave the workspace (`..`, absolute paths and symlinks out are refused), and agents get
   the core and data folders as `protect` (Claude Code: `permissions.deny` on Edit/Write). Agents that do not declare `"guard": true` are off.
-  To edit the core itself, open a workspace that contains your clone of aether-rsi (the clone or a folder above it): the lock comes off
-  there and returns when you switch back. `~/.aether-rsi/config.json` `core_locked` (`true`/`false`) overrides this. Hover the version in the header to see 🔒/🔓 and why.
+  **A pip-installed core is always locked**: `core_locked` cannot unlock it.
+  To edit the core itself, open a workspace that contains your git clone of aether-rsi (the clone or a folder above it): the lock comes off
+  there and returns when you switch back. `~/.aether-rsi/config.json` `core_locked` (`true`/`false`) overrides this for source checkouts only. Hover the version in the header to see 🔒/🔓 and why.
 - **Extension pages never get the core's origin**: sandboxed iframes, `Content-Security-Policy: sandbox`, postMessage only (§3).
   The core inlines a page's own scripts, styles and images, so it also works behind a login proxy (an opaque origin sends no cookies).
   A page can draft a message (`aether.send`) but only the person's click sends it.
@@ -264,6 +274,34 @@ and agents receive those folders in `protect`. The rule, in order:
 3. Otherwise it is locked.
 
 The lock is recomputed when the workspace changes. The shell shows 🔓 or 🔒 with the reason (`/api/info` `lock_reason`) when you hover the version in its header.
+
+### 6.1 Hold
+
+Another tool may tell this machine not to take new work for a while ―― e.g. a sync that lets one of two machines write a shared
+folder at a time. It names a file in `settings.json`:
+
+```json
+"hold": {"file": "/abs/hold.json", "take": ["argv", "…"], "force": ["argv", "…"], "check": ["argv", "…"], "log": "/tmp/aether-hold-take.log",
+         "progress": "/abs/progress.json"}
+```
+
+While `file` exists the core is held: `POST /api/send`, `/api/upload`, `/api/paste` and a job's `parallel` / `audio` answer
+`423 {error, hold: true}`, and no queued job starts (the ones already running go on). Reading, stopping and the task list still work.
+The tool writes the file as JSON, every key optional: `title`, `text`, `since` (ISO time), `take_label`, `force_label`, `force_note`,
+`check_label`, `view_label`, `taking: {until, text}` (a take is under way) and `failed: {why}` (the last take did not get it). The core shows those
+words as they are and adds none of its own beyond icons and times. The shell puts them in a modal over everything; View only folds it to
+a bar at the top, which opens it again. The take button runs `take` (`POST /api/hold/take`), the force button ―― shown only after
+`failed` ―― runs `force` (`{force: true}`), the check button runs `check` (`{check: true}`: the tool's own round now, instead of waiting for
+its timer): one of them at a time, detached from the core, its output appended to `log`. Only the shell may
+ask (an agent's `AETHER_TOKEN` gets 403). The tool removes the file when the work is back; the shell sees it within a second
+(`/api/poll` `hold`: the file's change time, 0 when not held). `GET /api/hold` gives `{held, busy, taking, progress}`: `busy` lists the jobs
+that run or wait ―― a tool that is about to hand the folder away waits until it is empty (an agent's own job is left out when it asks
+with its `AETHER_TOKEN`).
+`progress` names a JSON file the tool writes while it copies (`{op: "pull"|"push", phase: "listing"|"copying"|"done"|"error",
+files_done, files_total, bytes_done, bytes_total, current, error}`): while held, `GET /api/hold` also gives it as `progress` ――
+null once `phase` is `done`, 10 minutes after an `error`, or when the file has not changed for 45 minutes (a tool that died half
+way). The shell draws it as numbers and a bar under the words, and reads `/api/hold` every second while a command runs or a copy is
+under way (`/api/poll` moves only when the hold file or the command changes).
 
 ## 7. Not in v0.1
 

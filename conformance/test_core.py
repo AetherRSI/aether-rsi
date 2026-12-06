@@ -38,6 +38,33 @@ class Guard(unittest.TestCase):
         with self.assertRaises(files.Outside):
             files.read(self.ws, "a/b.txt", deny=[self.ws / "a"])
 
+    def test_zip_stores_what_is_compressed_already(self):
+        """⬇ of a folder of png and pdf: deflating them again took most of the time and saved little (2026-11-23), so they are stored.
+        Written into a stream that cannot seek (the server sends the zip while it is made), it is still a whole zip."""
+        import io
+        import zipfile
+        (self.ws / "a/shot.png").write_bytes(b"\x89PNG" + b"a" * 5000)
+
+        class Stream(io.RawIOBase):   # like the socket: no seek, no tell
+            def __init__(self):
+                self.got = bytearray()
+
+            def writable(self):
+                return True
+
+            def write(self, b):
+                self.got += b
+                return len(b)
+
+        out = Stream()
+        name, picked, empty = files.zip_pick(self.ws, "a")
+        files.zip_write(picked, empty, out)
+        z = zipfile.ZipFile(io.BytesIO(bytes(out.got)))
+        self.assertEqual(name, "a.folder.zip")
+        self.assertIsNone(z.testzip())
+        how = {i.filename: i.compress_type for i in z.infolist()}
+        self.assertEqual((how["a/shot.png"], how["a/b.txt"]), (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+
 
 class Compose(unittest.TestCase):
     def test_plain(self):
@@ -114,7 +141,10 @@ class Api(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(i["locked"])
         self.assertEqual(i["protocol"], "0.1")
-        self.assertEqual({a["id"] for a in i["agents"]}, {"claude-code", "echo-agent"})   # the core's fallback + the sample
+        self.assertEqual({a["id"] for a in i["agents"]}, {"claude-code", "gemini", "echo-agent"})   # the core's fallbacks + the sample
+        folders = {a["id"]: a["folder"] for a in i["agents"]}   # the agent menu's 📁: a folder in the workspace, none for the core's spare copies
+        self.assertEqual(folders["echo-agent"], "extensions/agent/echo-agent")
+        self.assertEqual((folders["claude-code"], folders["gemini"]), ("", ""))
         self.assertEqual(i["errors"], [])
 
     def test_post_needs_header(self):
@@ -138,6 +168,54 @@ class Api(unittest.TestCase):
         self.assertEqual(t["agent"], "echo-agent")
         self.assertGreaterEqual(t["last"], j2["ts"])
         self.assertGreater(t["last"], t["ts"])
+
+    def test_reply_buttons_and_the_reason_a_task_ended(self):
+        """done {actions}: kept on the job, cleaned (known keys, http(s) only). A task marked done carries its outcome; doing clears it."""
+        _, r = self.live.json("api/send", {"text": "/actions please", "agent": "echo-agent"})
+        j = self.live.wait_job(r["job"])
+        self.assertEqual(j["actions"], [{"label": "Again", "icon": "Refresh", "tip": "Send “again” to this task", "send": "again"}])
+        tid = r["task"]["id"]
+        self.assertEqual(self.live.json(f"api/tasks/{tid}", {"status": "done", "outcome": "cancelled"})[1]["outcome"], "cancelled")
+        self.assertEqual(next(x for x in self.live.json("api/tasks?all=1")[1] if x["id"] == tid)["outcome"], "cancelled")
+        self.assertEqual(self.live.call(f"api/tasks/{tid}", {"outcome": "maybe"})[0], 400)
+        self.assertEqual(self.live.json(f"api/tasks/{tid}", {"status": "doing"})[1]["outcome"], "")
+        _, plain = self.live.json("api/send", {"text": "no buttons", "agent": "echo-agent"})
+        self.assertEqual(self.live.wait_job(plain["job"])["actions"], [])
+
+    def test_good_and_bad_come_from_a_person_and_stay_in_the_marks(self):
+        """👍 Good / 👎 Bad (2026-11-21): done with outcome good|bad, only from the page; each reason given stays in GET api/marks with the task's latest job."""
+        _, r = self.live.json("api/send", {"text": "judge me", "agent": "echo-agent"})
+        self.live.wait_job(r["job"])
+        tid = r["task"]["id"]
+        person = {"Origin": f"http://127.0.0.1:{self.live.port}", "Sec-Fetch-Site": "same-origin"}
+        self.assertEqual(self.live.call(f"api/tasks/{tid}", {"status": "done", "outcome": "good"})[0], 403)   # an agent's curl: no browser headers
+        self.assertEqual(self.live.call(f"api/tasks/{tid}", {"status": "done", "outcome": "bad"}, {**person, "Authorization": "Bearer tok"})[0], 403)
+        self.assertEqual(self.live.json(f"api/tasks/{tid}", {"status": "done", "outcome": "bad"}, person)[1]["outcome"], "bad")
+        self.assertEqual(self.live.json(f"api/tasks/{tid}", {"status": "doing"})[1]["outcome"], "")   # reopened: the task forgets, the marks keep it
+        self.assertEqual(self.live.json(f"api/tasks/{tid}", {"status": "done", "outcome": "good"}, person)[1]["outcome"], "good")
+        mine = [m for m in self.live.json("api/marks?since=1")[1] if m["task"] == tid]
+        self.assertEqual([(m["job"], m["outcome"]) for m in mine], [(r["job"], "bad"), (r["job"], "good")])
+        self.assertEqual(self.live.call("api/marks?since=x")[0], 400)
+
+    def test_buttons_while_it_runs(self):
+        """{actions} before done: on the running job; a click injects into it; done's own replace them. A stopped job keeps none."""
+        _, r = self.live.json("api/send", {"text": "/slow /actions", "agent": "echo-agent"})
+        self.live.wait_job(r["job"], states=("running",))
+        end = time.time() + 5
+        while not self.live.json(f"api/jobs/{r['job']}")[1]["actions"] and time.time() < end:
+            time.sleep(0.1)
+        self.assertEqual(self.live.json(f"api/jobs/{r['job']}")[1]["actions"], [{"label": "Hurry", "icon": "Bolt", "tip": "Skip the rest of the wait", "send": "hurry"}])
+        self.assertTrue(self.live.json("api/send", {"text": "hurry", "inject": r["job"]})[1]["injected"])
+        j = self.live.wait_job(r["job"])
+        self.assertIn("↪ hurry", j["reply"])
+        self.assertEqual([a["send"] for a in j["actions"]], ["again"])
+        _, s = self.live.json("api/send", {"text": "/slow /actions", "agent": "echo-agent"})
+        self.live.wait_job(s["job"], states=("running",))
+        end = time.time() + 5
+        while not self.live.json(f"api/jobs/{s['job']}")[1]["actions"] and time.time() < end:
+            time.sleep(0.1)
+        self.live.json(f"api/jobs/{s['job']}/stop", {})
+        self.assertEqual(self.live.wait_job(s["job"], states=("stopped",))["actions"], [])
 
     def test_running_task_stays_listed_and_more_reopens(self):
         """Marked done while its job runs: still in the list, as running. Asking a done task for more puts it back to doing."""
@@ -403,7 +481,7 @@ class Api(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertNotEqual(r["task"]["id"], a["task"]["id"])
         self.assertEqual(r["task"]["title"], "/slow same task as a")
-        jc = self.live.wait_job(c["job"], states=("running",), task=r["task"]["id"])   # beside a, in its new task
+        jc = self.live.wait_job(c["job"], states=("running",), task=r["task"]["id"], lines=True)   # beside a, in its new task
         self.assertNotIn("continuing", jc["lines"][0])   # a session of its own: a new conversation
         self.assertEqual(self.live.json(f"api/jobs/{a['job']}/parallel", {})[0], 409)
         self.assertEqual(self.live.json("api/jobs/nope/parallel", {})[0], 404)
@@ -421,7 +499,7 @@ class Api(unittest.TestCase):
         self.assertTrue(r["parallel"])
         self.assertNotEqual(r["task"]["id"], a["task"]["id"])
         self.assertEqual(r["task"]["title"], "/slow beside a")   # named after its first line
-        jr = self.live.wait_job(r["job"], states=("running",), task=r["task"]["id"])   # runs now, beside a
+        jr = self.live.wait_job(r["job"], states=("running",), task=r["task"]["id"], lines=True)   # runs now, beside a
         self.assertNotIn("continuing", jr["lines"][0])   # a session of its own: a new conversation
         self.assertEqual(self.live.json("api/send", {"text": "x", "agent": "echo-agent", "task": a["task"]["id"], "first": True, "parallel": True})[0], 400)
         _, d = self.live.json("api/send", {"text": "a free session", "agent": "echo-agent"})
@@ -550,8 +628,12 @@ class Api(unittest.TestCase):
         code, h, body = self.live.call("x/json-preview/aether-sdk.js")
         self.assertEqual(code, 200)
         self.assertIn(b"window.aether", body)
-        for name in (b"bar(", b"fullscreen("):   # a page's own controls in the shell's bar (spec/custom.md §3.1)
+        for name in (b"bar(", b"fullscreen(", b"openJob("):   # a page's own controls in the shell's bar (spec/custom.md §3.1) and job jump
             self.assertIn(name, body)
+        code, _, core_js = self.live.call("static/core.js")
+        self.assertEqual(code, 200)
+        for sym in (b"function jobOf(", b"function openJob(", b'"job.open"'):
+            self.assertIn(sym, core_js)
         code, _, body = self.live.call("x/json-preview/aether-icons.js")   # the shell's one-colour icons, beside any entry (spec/custom.md §3)
         self.assertEqual(code, 200)
         for name in (b"function mui(", b"function muiText(", b"AttachFile:"):
@@ -574,6 +656,8 @@ class Api(unittest.TestCase):
         self.assertTrue(all(n.startswith("hello-app/") for n in names))
         for path, want in (("", 404), ("..", 403), ("apps/hello-app/index.html", 404), ("nope", 404)):
             self.assertEqual(self.live.call(f"api/zip?path={path}")[0], want, path)
+        self.assertFalse(hasattr(files, "MAX_ZIP"))
+        self.assertEqual((h.get("Transfer-Encoding"), h.get("Content-Length")), ("chunked", None))   # sent while it is made: the download shows at once
 
 
 class Unlocked(unittest.TestCase):
@@ -585,7 +669,7 @@ class Unlocked(unittest.TestCase):
             live.close()
 
     def test_rule(self):
-        """Unlocked by a workspace that holds the core's own clone; config core_locked (either way) wins; a pip install never."""
+        """Unlocked by a workspace that holds the core's own clone; config core_locked (either way) wins; a pip install never, whatever the config."""
         top = Path(tempfile.mkdtemp()).resolve()
         repo = top / "aether-rsi"
         for d in ("aether", "spec", "conformance", "projects"):
@@ -602,6 +686,7 @@ class Unlocked(unittest.TestCase):
         locked, why = lock_state(None, top, site)
         self.assertTrue(locked)
         self.assertIn("installed package", why)
+        self.assertTrue(lock_state(False, top, site)[0])
 
     def test_workspace_holding_the_core(self):
         live = Live(str(REPO))
@@ -678,6 +763,18 @@ class Workspace(unittest.TestCase):
             self.assertEqual(started.json("api/info")[1]["recent"], [str(a), str(b)])
         finally:
             started.close()
+
+    def test_title(self):
+        """The header's name: saved in config.json with its spaces tidied, shown by /api/info; empty brings back the default; too long or not a string is refused."""
+        self.assertEqual(self.live.json("api/info")[1]["title"], "")
+        self.assertEqual(self.live.json("api/config", {"title": "  My   Aether "})[1]["title"], "My Aether")
+        self.assertEqual(self.live.json("api/info")[1]["title"], "My Aether")
+        self.assertEqual(json.loads((self.live.data / "config.json").read_text())["title"], "My Aether")
+        self.assertEqual(self.live.call("api/config", {"title": "x" * 41})[0], 400)
+        self.assertEqual(self.live.call("api/config", {"title": 1})[0], 400)
+        self.live.json("api/config", {"title": ""})
+        self.assertEqual(self.live.json("api/info")[1]["title"], "")
+        self.assertNotIn("title", json.loads((self.live.data / "config.json").read_text()))
 
     def test_extension_page_cannot_set_it(self):
         self.assertEqual(self.live.call("api/config", {"workspace": "/tmp"}, {"X-Aether": ""})[0], 403)
@@ -830,10 +927,79 @@ class Upload(unittest.TestCase):
         names = set(zipfile.ZipFile(io.BytesIO(body)).namelist())
         self.assertEqual(names, {"lab/", "lab/aether.json", "lab/index.html", "lab/tools/go.py", "lab/runs/", "lab/sim/experiments/"})
         names = set(zipfile.ZipFile(io.BytesIO(self.live.call("api/zip?path=lab&force=1")[2])).namelist())
-        self.assertTrue({"lab/runs/r1/train.py", "lab/venv/pyvenv.cfg", "lab/log.md", "lab/sim/experiments/e1/check.py"} <= names)
+        self.assertTrue({"lab/runs/r1/train.py", "lab/log.md", "lab/sim/experiments/e1/check.py"} <= names)
+        self.assertNotIn("lab/venv/pyvenv.cfg", names)
         (app / "aether.json").write_text(json.dumps({"aether": "0.1", "kind": "app", "id": "lab", "label": "L", "entry": "index.html", "history": ["../other"]}))
         self.assertIn("other/old.json", [d["target"] for d in self.live.json("api/zipdeps?path=lab&history=0")[1]["deps"]])   # a broken manifest: nothing is left out
         self.assertNotIn("app", [i for i in self.live.json("api/files?path=")[1]["items"] if i["name"] == "lab"][0])
+
+    def test_chunked_retry_and_abort(self):
+        """Chunked upload survives dropped pieces and lost responses, reports received offset, cleans aborted temps and stale ones."""
+        import time
+        stale = self.ws / ".old.zip.deadbeef12.aether-upload"
+        stale.write_bytes(b"stale")
+        old_t = time.time() - files.UPLOAD_STALE - 60
+        os.utime(stale, (old_t, old_t))
+
+        uid = "abc123456789"
+        q = f"api/upload?path=&name=big.bin&id={uid}&offset=0&total=10"
+        h = {"Content-Type": "application/octet-stream", "X-Aether": "1"}
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.live.port}/{q}", b"hello", h), timeout=10) as r:
+            self.assertEqual((r.status, json.loads(r.read())), (200, {"received": 5}))
+        self.assertFalse(stale.exists())   # swept on new chunked upload start
+        self.assertEqual(self.live.json(f"api/upload?path=&name=big.bin&id={uid}"), (200, {"received": 5}))
+        # Idempotent retry of piece 0 (lost 200 response)
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.live.port}/{q}", b"hello", h), timeout=10) as r:
+            self.assertEqual((r.status, json.loads(r.read())), (200, {"received": 5}))
+        # Mid-piece drop on piece 1 preserves piece 0 bytes instead of deleting or corrupting the temp file
+        with self.assertRaises(ValueError):
+            files.upload(self.ws, "", "big.bin", io.BytesIO(b"wo"), 5, part=(uid, 5, 10))
+        self.assertEqual(self.live.json(f"api/upload?path=&name=big.bin&id={uid}"), (200, {"received": 5}))
+        q2 = f"api/upload?path=&name=big.bin&id={uid}&offset=5&total=10"
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.live.port}/{q2}", b"world", h), timeout=10) as r:
+            self.assertEqual((r.status, json.loads(r.read())), (200, {"path": "big.bin"}))
+        self.assertEqual((self.ws / "big.bin").read_bytes(), b"helloworld")
+        self.assertEqual(self.live.json(f"api/upload?path=&name=big.bin&id={uid}"), (200, {"received": 0}))
+
+        # Abort removes unfinished temp file immediately
+        uid2 = "abort1234567"
+        qa = f"api/upload?path=&name=aborted.bin&id={uid2}&offset=0&total=10"
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.live.port}/{qa}", b"12345", h), timeout=10) as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(self.live.json(f"api/upload/abort?path=&name=aborted.bin&id={uid2}", {}), (200, {"aborted": True}))
+        self.assertEqual(self.live.json(f"api/upload?path=&name=aborted.bin&id={uid2}"), (200, {"received": 0}))
+        self.assertEqual(sorted(p.name for p in self.ws.iterdir() if "aether-upload" in p.name), [])
+
+    def test_head_and_capped_open_range(self):
+        """HEAD /files/ reports size without body, and open-ended Range (bytes=start-) caps at 8 MiB so relays keep streaming."""
+        size = (9 << 20) + 123
+        with (self.ws / "big.mp4").open("wb") as f:
+            f.truncate(size)
+        url = f"http://127.0.0.1:{self.live.port}/files/big.mp4"
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers["Content-Length"], str(size))
+            self.assertEqual(r.headers["Accept-Ranges"], "bytes")
+            self.assertEqual(r.read(), b"")
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-"}), timeout=10) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers["Content-Range"], f"bytes 0-{(8 << 20) - 1}/{size}")
+            self.assertEqual(len(r.read()), 8 << 20)
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": f"bytes={8 << 20}-"}), timeout=10) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(r.headers["Content-Range"], f"bytes {8 << 20}-{size - 1}/{size}")
+            self.assertEqual(len(r.read()), size - (8 << 20))
+
+    def test_mkdir(self):
+        """POST /api/mkdir makes a new folder inside the workspace and refuses taken or unsafe names."""
+        self.assertEqual(self.live.json("api/mkdir", {"path": "", "name": "docs"}), (200, {"path": "docs"}))
+        self.assertTrue((self.ws / "docs").is_dir())
+        self.assertEqual(self.live.json("api/mkdir", {"path": "docs", "name": "2026 資料"}), (200, {"path": "docs/2026 資料"}))
+        self.assertTrue((self.ws / "docs/2026 資料").is_dir())
+        self.assertEqual(self.live.json("api/mkdir", {"path": "", "name": "docs"})[0], 400)
+        self.assertEqual(self.live.json("api/mkdir", {"path": "", "name": "a.md"})[0], 400)
+        for p, n, code in (("..", "x", 403), ("missing", "x", 404), ("", "", 400), ("", "..", 400), ("", "a/b", 400), ("", ".git", 400)):
+            self.assertEqual(self.live.json("api/mkdir", {"path": p, "name": n})[0], code, (p, n))
 
 
 class Install(unittest.TestCase):
@@ -862,6 +1028,43 @@ class Install(unittest.TestCase):
     def test_refuses_home(self):
         from aether import __main__ as m
         self.assertEqual(m.main(["--workspace", str(Path.home()), "--port", "0"]), 2)
+
+
+class Approval(unittest.TestCase):
+    """POST /api/approval sets Gemini CLI's approval mode in settings.json env, only from a person's browser page."""
+    PAGE = {"Sec-Fetch-Site": "same-origin", "Origin": "http://127.0.0.1"}
+
+    def setUp(self):
+        self.was = os.environ.get("AETHER_SETTINGS")
+        self.sfile = Path(tempfile.mkdtemp()) / "settings.json"
+        os.environ["AETHER_SETTINGS"] = str(self.sfile)
+        self.live = Live(str(Path(tempfile.mkdtemp()).resolve()))
+
+    def tearDown(self):
+        self.live.close()
+        if self.was is None:
+            os.environ.pop("AETHER_SETTINGS", None)
+        else:
+            os.environ["AETHER_SETTINGS"] = self.was
+
+    def test_approval_mode_browser_only_and_persists(self):
+        self.assertEqual(self.live.json("api/info")[1]["gemini_approval"], os.environ.get("AETHER_GEMINI_APPROVAL") or "auto_edit")
+        # Non-browser or agent requests must be refused
+        self.assertEqual(self.live.call("api/approval", {"mode": "yolo"})[0], 403)
+        self.assertEqual(self.live.call("api/approval", {"mode": "yolo"}, {**self.PAGE, "Authorization": "Bearer t"})[0], 403)
+        # Invalid mode is rejected
+        self.assertEqual(self.live.call("api/approval", {"mode": "bad"}, self.PAGE)[0], 400)
+        # Browser request persists yolo in settings.json and updates /api/info immediately
+        self.assertEqual(self.live.json("api/approval", {"mode": "yolo"}, self.PAGE), (200, {"gemini_approval": "yolo"}))
+        self.assertEqual(self.live.json("api/info")[1]["gemini_approval"], "yolo")
+        self.assertEqual(json.loads(self.sfile.read_text(encoding="utf-8"))["env"]["AETHER_GEMINI_APPROVAL"], "yolo")
+
+    def test_modal_has_auto_button(self):
+        html = (REPO / "aether/static/index.html").read_text(encoding="utf-8")
+        js = (REPO / "aether/static/core.js").read_text(encoding="utf-8")
+        self.assertIn('id="permauto"', html)
+        self.assertIn('api/approval', js)
+        self.assertIn('#permauto', js)
 
 
 if __name__ == "__main__":

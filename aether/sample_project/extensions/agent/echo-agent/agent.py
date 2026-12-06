@@ -2,7 +2,7 @@
 
 stdin  (from the core): {"type": "start", "prompt", "session", "cwd", "protect"}  then any number of  {"type": "inject", "text"}
 stdout (to the core):   {"step": "..."}  {"session": "..."}  ...  {"done": true, "reply": "..."}   or  {"error": "..."}
-Write "/slow" in the message to get a few seconds in which you can try ↪ Inject and ⏹ Stop; "/long" sends a step cut short with its whole text (full). It never writes a file, so it declares "guard": true.
+Write "/slow" in the message to get a few seconds in which you can try ↪ Inject and ⏹ Stop; "/long" sends a step cut short with its whole text (full); "/actions" offers a button under the reply that sends "again" (actions); with "/slow" too, a "Hurry" button shows while it runs and its inject ends the wait. It never writes a file, so it declares "guard": true.
 🎙 Voice (spec/agent.md §4.2, "audio": true): sent from the mic, it plays the person's voice back to them (16 kHz → 24 kHz) until the mic closes,
 and says how long it heard. "/ui" in the message asks the shell's screen once (spec/agent.md §4.4) and says how many items it saw.
 """
@@ -64,6 +64,8 @@ def main():
         out(step="📜 " + start["prompt"][:40], full="📜 " + start["prompt"])
     injected = []
     end = time.time() + (6 if "/slow" in start["prompt"] else 0)
+    if "/slow" in start["prompt"] and "/actions" in start["prompt"]:   # buttons while it runs (spec/agent.md §4): a click arrives as an inject
+        out(actions=[{"label": "Hurry", "icon": "Bolt", "send": "hurry", "tip": "Skip the rest of the wait"}])
     while True:
         wait = end - time.time()
         if wait <= 0:
@@ -78,8 +80,11 @@ def main():
             if msg.get("type") == "inject":
                 injected.append(msg["text"])
                 out(step=f"↪ heard: {msg['text'][:60]}")
+                if msg["text"] == "hurry":
+                    break
     reply = "Echo: " + start["prompt"] + "".join(f"\n↪ {t}" for t in injected)
-    out(done=True, reply=reply, cost=0)
+    acts = [{"label": "Again", "icon": "Refresh", "send": "again", "tip": "Send “again” to this task"}] if "/actions" in start["prompt"] else []   # spec/agent.md §4 "actions"
+    out(done=True, reply=reply, cost=0, **({"actions": acts} if acts else {}))
 
 
 if __name__ == "__main__":

@@ -93,7 +93,11 @@ class AgentEnv(unittest.TestCase):
             live.close()
 
     def test_agents_are_told(self):
-        self.assertEqual(self.env_in(False), {"AETHER_WORKSPACE_TRUSTED": "0", "AETHER_SECRETS": str(self.key), "AETHER_AGENT": "1"})
+        env = self.env_in(False)
+        hidden = env.pop("AETHER_SECRETS").split(os.pathsep)
+        self.assertEqual(env, {"AETHER_WORKSPACE_TRUSTED": "0", "AETHER_AGENT": "1"})
+        self.assertEqual(hidden[0], str(self.key))
+        self.assertEqual(Path(hidden[1]).name, "keys")   # the GitHub sign-ins (<data>/keys) too
         self.assertEqual(self.env_in(True)["AETHER_WORKSPACE_TRUSTED"], "1")
 
 

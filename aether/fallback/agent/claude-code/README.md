@@ -1,9 +1,10 @@
-# Claude Code agent (built in) ― Vertex AI only
+# Claude Code agent (built in) ― Vertex AI only, Claude Opus 5.5
 
 The agent that comes with the core (`aether/fallback/agent/claude-code/`). It puts the Claude Code CLI behind the agent protocol
 ([spec/agent.md](../../../../spec/agent.md)). A workspace that has its own `claude-code` in `extensions/` uses that one instead.
 
-**It is for Claude on Google Cloud Vertex AI only.** The core switches Claude Code to Vertex (`CLAUDE_CODE_USE_VERTEX=1` and the project,
+**It is for Claude on Google Cloud Vertex AI only** (Claude Opus 5.5; `AETHER_CLAUDE_MODEL`, e.g. `claude-opus-5-5`, pins the model).
+For a start without Google Cloud, the core's Gemini (AI Studio) agent takes a free key ([its README](../gemini/README.md)). The core switches Claude Code to Vertex (`CLAUDE_CODE_USE_VERTEX=1` and the project,
 region and key) only from `settings.json` `vertex`. Without it Claude Code falls back to whatever sign-in it has of its own, which this
 agent does not support. So before the first message:
 

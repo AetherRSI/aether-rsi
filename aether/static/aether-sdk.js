@@ -124,12 +124,79 @@ if (window.parent !== window) (function () {   // the SDK proper: only in a fram
   const PROTOCOL = "0.1";
   const handlers = {};
   const pending = {};
+  const sockets = new Map();
   let seq = 0, runs = {};
-  const post = (type, data) => parent.postMessage({ aether: PROTOCOL, type, ...data }, "*");
+  const post = (type, data, xfer) => parent.postMessage({ aether: PROTOCOL, type, ...data }, "*", xfer);
+  class AetherWebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      this._id = ++seq;
+      this.url = String(url);
+      this.protocol = "";
+      this.extensions = "";
+      this.binaryType = "blob";
+      this.bufferedAmount = 0;
+      this.readyState = 0;
+      this._on = {};
+      sockets.set(this._id, this);
+      const list = protocols == null ? [] : Array.isArray(protocols) ? protocols.map(String) : [String(protocols)];
+      post("ws.open", { id: this._id, url: this.url, protocols: list });
+    }
+    send(data) {
+      if (this.readyState === 0) throw new DOMException("Still in CONNECTING state.", "InvalidStateError");
+      if (this.readyState !== 1) return;
+      if (data instanceof ArrayBuffer) {
+        const buf = data.slice(0);
+        post("ws.send", { id: this._id, data: buf }, [buf]);
+      } else if (ArrayBuffer.isView(data)) {
+        const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+        post("ws.send", { id: this._id, data: buf }, [buf]);
+      } else if (data instanceof Blob) {
+        data.arrayBuffer().then((buf) => { if (this.readyState === 1) post("ws.send", { id: this._id, data: buf }, [buf]); });
+      } else {
+        post("ws.send", { id: this._id, data: String(data) });
+      }
+    }
+    close(code, reason) {
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      post("ws.close", { id: this._id, ...(code != null ? { code: +code } : {}), ...(reason != null ? { reason: String(reason) } : {}) });
+    }
+    _dispatch(d) {
+      if (d.event === "open") {
+        this.readyState = 1;
+        this.protocol = d.protocol || "";
+        this.extensions = d.extensions || "";
+        this.dispatchEvent(new Event("open"));
+      } else if (d.event === "message") {
+        const payload = d.data instanceof ArrayBuffer && this.binaryType === "blob" ? new Blob([d.data]) : d.data;
+        this.dispatchEvent(new MessageEvent("message", { data: payload }));
+      } else if (d.event === "error") {
+        this.dispatchEvent(new Event("error"));
+      } else if (d.event === "close") {
+        sockets.delete(this._id);
+        this.readyState = 3;
+        this.dispatchEvent(new CloseEvent("close", { code: d.code || 1000, reason: d.reason || "", wasClean: !!d.wasClean }));
+      }
+    }
+  }
+  for (const ev of ["open", "message", "error", "close"]) {
+    Object.defineProperty(AetherWebSocket.prototype, "on" + ev, {
+      get() { return this._on[ev] || null; },
+      set(fn) {
+        if (this._on[ev]) this.removeEventListener(ev, this._on[ev]);
+        this._on[ev] = typeof fn === "function" ? fn : null;
+        if (this._on[ev]) this.addEventListener(ev, this._on[ev]);
+      },
+    });
+  }
+  Object.assign(AetherWebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+  Object.assign(AetherWebSocket.prototype, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.addEventListener("message", (e) => {
     if (e.source !== parent || !e.data || typeof e.data.type !== "string") return;
     const d = e.data;
     if (d.type === "reply" && pending[d.id]) { const p = pending[d.id]; delete pending[d.id]; return d.ok ? p.ok(p.raw ? d : d.text) : p.ng(new Error(d.error)); }
+    if (d.type === "ws.event" && sockets.has(d.id)) return sockets.get(d.id)._dispatch(d);
     if (d.type === "bar" && runs[d.id]) runs[d.id](d.value);
     if (d.type === "ui") { let r; try { r = { ok: true, result: window.aetherUI.act(d) }; } catch (err) { r = { ok: false, error: err.message }; } return post("ui.reply", { id: d.id, ...r }); }   // 🖱 spec/agent.md §4.4
     (handlers[d.type] || []).forEach((f) => f(d));
@@ -140,14 +207,20 @@ if (window.parent !== window) (function () {   // the SDK proper: only in a fram
     /** core → you: "open" {path, name, text? | data? (ArrayBuffer, when the manifest says "binary": true), folder?, top?, state?, error?} · "rev" {rev} · "dest" {task} · "theme" {dark} · "scroll.to" {top} · "bar" {id, value} · "fullscreen" {on} */
     on(type, f) { (handlers[type] ||= []).push(f); },
     /** Add a quote chip to the composer. The user sends it (with @n) ―― you never send on your own. */
-    quote(label, text) { post("quote.add", { label, text }); },
+    quote(label, text, link) { post("quote.add", { label, text, ...(link ? { link } : {}) }); },   // link: your own DeepLink (http/https), quoted as it is instead of your path
     /** Put text into the composer (not sent). */
     send(text) { post("send", { text }); },
     /** Open a task's conversation. */
     openTask(id) { post("task.open", { id }); },
-    /** Read a text file inside your own folder (apps: the app folder · previews: the extension folder). */
-    read(path) { return ask("read", { path }); },
-    /** Apps: fetch from a server on this machine whose port the app's aether.json names in "ports" (url: http://127.0.0.1:<port>/…; GET, or POST with a string body).
+    /** Open a job's message in the conversation if it exists on this machine. Resolves to true when opened, false when not found. */
+    openJob(id) { return ask("job.open", { job: String(id || "") }, true).then((d) => !!d.found); },
+    /** Apps whose manifest says "run": true (and previews with it that the person allowed, spec/preview.md §1.1), on the person's click only: start text now as a new task of its own (its own session, so it runs
+     *  beside the others), with your app quoted as label/quote. Resolves to {task, job}; null when the person declined the approval step. */
+    run(text, label = "", quote = "") { return ask("task.run", { text: String(text || ""), label: String(label || ""), quote: String(quote || "") }, true).then((d) => d.task ? { task: d.task, job: d.job } : null); },
+    /** Read a text file inside your own folder (apps: the app folder · previews: the extension folder).
+     *  {near: true}: beside the open file (its folder and below) ―― previews with "near" that the person allowed (spec/preview.md §1.1). */
+    read(path, { near = false } = {}) { return ask("read", { path, ...(near ? { near: true } : {}) }); },
+    /** Apps (and previews the person allowed): fetch from a server on this machine whose port the aether.json names in "ports" (url: http://127.0.0.1:<port>/…; GET, or POST with a string body).
      *  The shell fetches it for you ―― behind a cookie-authenticated relay your own requests carry no cookie. Resolves to a Response; rejects like fetch when it cannot reach. */
     fetch(url, { method = "GET", body, headers = {} } = {}) {
       const contentType = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type")?.[1];
@@ -155,13 +228,19 @@ if (window.parent !== window) (function () {   // the SDK proper: only in a fram
         (d) => new Response([204, 205, 304].includes(d.status) ? null : d.data, { status: d.status, statusText: d.statusText, headers: d.contentType ? { "Content-Type": d.contentType } : {} }),
         (e) => { throw new TypeError(e.message); });
     },
+    ws(url, protocols) { return new AetherWebSocket(url, protocols); },
+    /** Previews: a picture in the data folder (path relative to the workspace, as a link in the open file resolves) → a blob: URL for <img>.
+     *  The shell reads it ―― behind a cookie-authenticated relay the frame's own <img src> carries no cookie. */
+    image(path) { return ask("image", { path: String(path) }, true).then((d) => URL.createObjectURL(new Blob([d.data], { type: d.contentType || "" }))); },
+    /** Streaming previews: fetch the open file's bytes via the shell (fallback when the frame cannot load the streaming URL directly behind a cookie-authenticated relay). */
+    bytes() { return ask("bytes", {}, true).then((d) => d.data); },
     /** Previews whose aether.json names "render" (a command the core runs, spec/preview.md §3.2): the pages it drew of the open file.
      *  Resolves to {state: "ready"|"stale"|"none", running, error, key, dir, pages: [names], data: [ArrayBuffer]} ―― stale: drawn for an older
      *  version of the file (show it, then ask again with wait). force: draw again. wait: answer when the drawing ends.
      *  page + width (1920 · 2560 · 3840): that page drawn larger → {key, name, file, data: ArrayBuffer}. */
     render({ force = false, wait = false, page = 0, width = 0 } = {}) { return ask("render", { force, wait, page, width }, true); },
-    /** Follow a link: an http(s)/mailto URL opens in a new tab; otherwise a workspace file or folder opens in the shell (path relative to the workspace, rejects if missing). */
-    open(path, hash) { if (/^(https?|mailto):/i.test(path)) { post("url.open", { url: path }); return Promise.resolve(""); } return ask("file.open", { path, hash }); },
+    /** Follow a link: an http(s)/mailto URL opens in a new tab (a server on this machine, http://127.0.0.1:<port>/…, from the domain the shell is open on: through a relay its /proxy/<port>/); otherwise a workspace file or folder opens in the shell (path relative to the workspace, rejects if missing). */
+    open(path, hash) { if (/^(https?|mailto|ms-outlook|googlegmail):/i.test(path)) { post("url.open", { url: path }); return Promise.resolve(""); } return ask("file.open", { path, hash }); },
     /** Tell the shell where you are scrolled to, so ← → can come back here. */
     scrolled(top) { post("scroll", { top }); },
     /** Remember a small JSON value (≤ 4 KB) for your extension in this browser. It comes back as "open" {state}. */
@@ -171,6 +250,16 @@ if (window.parent !== window) (function () {   // the SDK proper: only in a fram
     download(name, data, mime = "") {
       if (!(data instanceof ArrayBuffer)) return post("download", {});
       parent.postMessage({ aether: PROTOCOL, type: "download", name: String(name || "download"), mime: String(mime), data }, "*", [data]);
+    },
+    /** Apps: save exported bytes (an ArrayBuffer ―― e.g. video, PPTX, PDF or zip archive) into the workspace's visible extensions/outputs/<app-id>/
+     *  folder without overwriting existing files. Resolves to {path} relative to the workspace. Data is transferred, so do not use it afterwards. */
+    export(name, data, mime = "") {
+      if (!(data instanceof ArrayBuffer)) return Promise.reject(new TypeError("export needs (name, ArrayBuffer)"));
+      const id = ++seq;
+      return new Promise((ok, ng) => {
+        pending[id] = { ok, ng, raw: true };
+        parent.postMessage({ aether: PROTOCOL, type: "export", id, name: String(name || "export"), mime: String(mime), data }, "*", [data]);
+      }).then((d) => ({ path: d.path }));
     },
     /** Put your own controls in the shell's bar, next to 📎 🔄 (spec/custom.md §3.1). Replaces the previous ones; [] clears.
      *  items: [{id, label, icon?, title?, primary?, disabled?, options?: [{value, label, icon?, title?, full?} | {head}], select?, value?, full?, run?(value)}]

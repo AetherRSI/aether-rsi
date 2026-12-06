@@ -1,0 +1,9 @@
+{
+  "aether": "0.1",
+  "kind": "agent",
+  "id": "gemini",
+  "label": "Gemini (AI Studio)",
+  "command": ["{python}", "{dir}/agent.py"],
+  "inject": true,
+  "guard": true
+}

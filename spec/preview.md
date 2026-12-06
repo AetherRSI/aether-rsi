@@ -33,11 +33,35 @@ The samples (md, json, pptx and text) live outside this checkout; `text-preview`
 | Field | Rule |
 |:--|:--|
 | `entry` | A file inside the folder (relative, no `..`) |
-| `match` | File extensions, e.g. `[".md", ".markdown"]`. `"*"` = a fallback: it opens only the file types no other preview matches (files without an extension included) |
-| `binary` | `true`: the page gets the file as bytes (`data`, an ArrayBuffer, up to 50 MB) instead of `text` (UTF-8, up to 2 MB). For pptx, images, archives |
+| `match` | File extensions, e.g. `[".md", ".markdown"]`, or a longer ending such as `".plan.md"`. The longest ending that a preview claims wins: `status.plan.md` opens with the preview of `.plan.md`, and with the one of `.md` when none claims `.plan.md`. `"*"` = a fallback: it opens only the file types no other preview matches (files without an extension included) |
+| `binary` | `true`: the page gets the file as bytes (`data`, an ArrayBuffer, up to 50 MB; 500 MB for video and audio. The shell reads it in 16 MiB Range pieces, so a relay that caps one response still passes it) instead of `text` (UTF-8, up to 2 MB). For pptx, images, archives |
 | `render` | argv list (`{dir}` = the extension folder, `{python}` = the core's Python): a program that draws the file's pages as images, for what a browser cannot draw faithfully (a .pptx by LibreOffice). The core runs it, the page asks for the pages with `render`. See §3.2 |
+| `near` | `true`: asks to read the files beside the open file (its folder and below), as an app reads its own folder. §1.1 |
+| `ports`, `run`, `agent_rules` | As an app's ([app.md §1](app.md#1-manifest-fields)): `fetch` from these ports of this machine, start a task on the person's click, the rules the agent reads first (a file inside the folder). Each is an ask. §1.1 |
 
-A preview is served from `x/<id>/`; `read` reads files inside that folder.
+A preview is served from `x/<id>/`; `read` reads files inside that folder. A link inside that folder may point into the folder of
+another preview the core found (`base/` → `../md-preview`): its files are served and inlined as the preview's own, so a preview can
+build on another one and gain what it gains.
+
+### 1.1 Asking for more: the person allows it per file
+
+A preview that names `near`, `ports` or `run` asks for what an app may do. Nothing of it works until the person allows it. The first
+time such a preview opens a file, the shell shows what it asks and four choices:
+
+| Choice | Kept | Then |
+|:--|:--|:--|
+| Always allow this preview | `<data>/config.json` `grants` `{"<id>": {"all": true}}` | every file it opens, on this machine |
+| Always allow for this file | `grants` `{"<id>": {"files": ["<absolute path>"]}}` | that file only (moved or renamed: asked again) |
+| Allow this time | nothing (the open page only) | asked again after a reload |
+| View only | nothing | the preview opens without its asks, as a preview without them |
+
+- Only the person grants or takes back (`POST /api/config` `{grant: {id, file?, on}}`): a request from an agent's job is refused, as `/api/trust` is.
+  ⚙ (the workspace dialog) lists what is allowed and takes it back.
+- Each machine keeps its own `grants`: what one allows does not reach another.
+- Allowed, a preview has what an app has: `read` with `{near: true}` reads beside the open file (`aether.read(path, {near: true})`),
+  `fetch` reaches its `ports`, `run` starts a task quoting the open file with its `agent_rules`. Without the ask in the manifest the
+  grant gives nothing.
+- It still cannot write: like an app, it writes through a server of its own (`ports`).
 
 #### 3.2 Pages drawn by a program (`render`)
 

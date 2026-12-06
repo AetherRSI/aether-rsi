@@ -1,5 +1,5 @@
 // AetherRSI shell: ① 📋 Tasks (🧭 All · 🔄 In progress bundled by session · 👀 To review · ✅ Done) over the conversation of one task (or 🧭 All) · ② the panel (📂 Files) · ③ the composer.
-// Survives a reload: the open task is the URL's #task=<id>, the draft, quotes, the line between tasks and conversation, panel width and open folders live in localStorage.
+// Survives a reload: the open task is the URL's #task=<id>, the draft of each conversation, quotes, the line between tasks and conversation, panel width and open folders live in localStorage.
 // Previews and apps run in sandboxed iframes and talk to this page only through postMessage (spec/custom.md §3).
 const $ = (s) => document.querySelector(s);
 // Icons are one-colour Material icons (icons.js, 2026-10-24 "use these icons everywhere, each a simple single colour"):
@@ -21,6 +21,8 @@ const el = (tag, attrs = {}, ...kids) => {
 };
 const LS = localStorage, POLL = 1000;
 const LOOPBACK = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}\//;   // a server on this machine (the same hosts as aether.json "url")
+const LOOPBACK_WS = /^wss?:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d{1,5}(\/|$)/;
+const FRAME_WS = new Map();
 const short = (s, n = 30) => (s.length > n ? `${s.slice(0, n)}…` : s);
 let INFO = null, DEST = null, AGENT = "", REV = -1, RELOADING = false;   // RELOADING: --reload holds the queue to swap in new code
 let QUOTES = JSON.parse(LS.aetherQuotes || "[]");   // [{n?, label, text, path?, rules?, task?, job?, inject?|append?|edit?, tid?}]
@@ -28,8 +30,66 @@ let QUOTES = JSON.parse(LS.aetherQuotes || "[]");   // [{n?, label, text, path?,
 async function api(path, body) {   // relative paths: the same behind a proxy prefix
   const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Aether": "1" }, body: JSON.stringify(body) } : {});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { body: j });
+  if (!r.ok) { if (r.status === 423 && j.hold) holdRefresh(true); throw Object.assign(new Error(j.error || r.statusText), { body: j }); }
   return j;
+}
+// 🔒 Hold (settings.json hold, spec/custom.md §6.1): another tool says this machine must not take new work now (2026-11-09 "instead of stopping
+// Windows, show 'working on the Mac' with a take-over button"). A modal says who has it and since when; ⏏ View only folds it to a bar.
+let HOLD = { stamp: 0, taking: false, view: false };
+async function holdRefresh(open) {
+  let s; try { s = await api("api/hold"); } catch (e) { console.error(e); return; }
+  if (open) HOLD.view = false;
+  drawHold(s);
+}
+function holdTime(iso) { const d = iso ? new Date(iso) : null; return d && !isNaN(d) ? d.toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""; }
+function drawHold(s) {
+  let w = $("#hold"), bar = $("#holdbar");
+  const h = s.held;
+  if (!h) { w?.remove(); bar?.remove(); HOLD.view = false; clearTimeout(HOLD.timer); return; }
+  if (!w) { w = el("div", { id: "hold", role: "dialog", "aria-modal": "true", "aria-labelledby": "holdt" }); document.body.append(w); }
+  if (!bar) { bar = el("button", { id: "holdbar", type: "button", onclick: () => { HOLD.view = false; holdRefresh(); } }); document.body.append(bar); }
+  const until = h.taking?.until ? new Date(h.taking.until) : null, waiting = s.taking || (until && until > new Date());
+  const take = async (kind) => {   // "take" | "force" | "check" (look again now: the tool's own round, e.g. ssync tick)
+    try { await api("api/hold/take", kind === "take" ? {} : { [kind]: true }); } catch (e) { alert(e.message); }
+    holdRefresh();
+  };
+  const since = holdTime(h.since), p = s.progress;
+  w.replaceChildren(el("div", { class: "holdcard" },
+    el("h2", { id: "holdt" }, mui("Lock"), h.title),
+    h.text && el("p", {}, h.text),
+    since && el("p", { class: "holdsince", title: h.since }, mui("History", { class: "inl" }), ` ${since}`),
+    waiting && (h.taking?.text || until || !p) && el("p", { class: "holdbusy" }, el("span", { class: "holdspin" }), h.taking?.text || (until ? `… ${holdTime(h.taking.until)}` : "…")),   // a bare "…" over the progress says nothing more
+    p && holdProgress(p),
+    !waiting && h.failed && el("p", { class: "holdfail" }, mui("Warning", { class: "inl" }), ` ${h.failed.why || ""}`),
+    s.busy.length ? el("p", { class: "holdsince", title: "Jobs that run or wait on this machine" }, mui("Assignment", { class: "inl" }), ` ${s.busy.length}`) : null,
+    el("div", { class: "holdbtns" },
+      h.can_take && el("button", { type: "button", class: "holdtake", disabled: waiting ? "" : null, onclick: () => take("take") }, mui("LockOpen"), h.take_label),
+      h.can_check && el("button", { type: "button", class: "holdcheck", disabled: waiting ? "" : null, onclick: () => take("check") }, mui("Refresh"), h.check_label),
+      h.can_force && h.failed && !waiting && el("button", { type: "button", class: "holdforce", title: h.force_note || h.force_label, onclick: () => { if (confirm(h.force_note ? `${h.force_label}\n\n${h.force_note}` : `${h.force_label}?`)) take("force"); } }, mui("Warning"), h.force_label),
+      el("button", { type: "button", class: "holdview", onclick: () => { HOLD.view = true; drawHold(s); } }, mui("Visibility"), h.view_label))));
+  const pct = p?.phase === "copying" ? holdPct(p) : null;
+  bar.replaceChildren(mui("Lock"), ` ${h.title}`, since ? ` · ${since}` : "", pct != null ? ` · ${pct}%` : waiting || p ? " · …" : "", el("u", {}, h.can_take ? h.take_label : ""));
+  bar.title = h.text;
+  w.hidden = HOLD.view; bar.hidden = !HOLD.view;
+  // /api/poll moves only when the hold file or the command changes: while a command runs or a copy is under way, read again every second
+  clearTimeout(HOLD.timer);
+  if (waiting || p) HOLD.timer = setTimeout(() => holdRefresh(), 1000);
+}
+// The tool's progress file (settings.json hold.progress): pull = ↓ (into this machine), push = ↑. Numbers only, no words of the core's own
+function holdPct(p) {
+  const [d, t] = p.bytes_total ? [p.bytes_done, p.bytes_total] : [p.files_done, p.files_total];
+  return t ? Math.min(100, Math.floor((100 * (d || 0)) / t)) : null;
+}
+function holdProgress(p) {
+  const dir = mui(p.op === "push" ? "ArrowUpward" : "ArrowDownward", { class: "inl" });
+  if (p.phase === "error") return el("p", { class: "holdfail holdprog", title: p.op || "" }, mui("Warning", { class: "inl" }), dir, ` ${p.error || ""}`);
+  const pct = p.phase === "copying" ? holdPct(p) : null;
+  const n = p.files_total != null ? `${p.files_done || 0} / ${p.files_total}` : "";
+  const b = p.bytes_total ? `${kb(p.bytes_done || 0)} / ${kb(p.bytes_total)}` : "";
+  return el("div", { class: "holdprog", title: `${p.op || ""} ${p.phase || ""}`.trim() },
+    el("div", { class: "holdprogrow" }, dir, pct == null ? el("span", { class: "holdspin" }) : el("b", {}, `${pct}%`), el("span", {}, [n, b].filter(Boolean).join(" · "))),
+    el("div", { class: "holdprogbar" + (pct == null ? " indet" : "") }, el("i", { style: pct == null ? "" : `width:${pct}%` })),
+    p.current && el("div", { class: "holdprogcur", title: p.current }, p.current));
 }
 // Another session's running job is editing a file this message quotes (409 conflict): the person approves before it is sent (2026-10-18
 // "when a message would change a task another task is editing, ask the person first"). Approved → the same request again with confirm: true.
@@ -62,7 +122,20 @@ const agentMark = (id) => {   // the manifest's icon where room is short, else t
   const a = agentOf(id);
   return a.icon ? el("span", { class: "amark", role: "img", "aria-label": a.label, title: a.label, style: `--mask:url("${encodeURI(a.icon)}")` }) : a.label;
 };   // the manifest's icon where room is short, else the label
-const agentBadge = (id) => { const a = agentOf(id); return a.icon ? [agentMark(id), ` ${a.label.replace(/^\P{L}+/u, "")}`] : [a.label]; };   // icon + name, the label's emoji dropped (2026-10-22 "💎 Gemini Argon is working ― use the Gemini or Claude icon here too")
+// A variant's (or an axis option's) mark: its manifest icon (a Material name) or mark (up to 2 characters, a chemical symbol), so Send shows
+// which setting is picked without words (2026-12-06 "make the icon show what is picked"). null when it has neither
+const pickBadge = (o) => {
+  if (o?.icon && MUI[o.icon]) return mui(o.icon, { class: "abadge" });
+  return o?.mark ? el("span", { class: "abadge abadge-mark", "aria-hidden": "true" }, o.mark) : null;
+};
+const pickBadges = (id) => {   // the picked setting's marks: one per axis (model, effort), else the variant's own
+  const a = agentOf(id), v = variantOf(id);
+  if (!v) return [];
+  const parts = v.id.split(".");
+  if (a.axes?.length === parts.length) return a.axes.map((x, k) => pickBadge(x.options.find((o) => o.id === parts[k]))).filter(Boolean);
+  return [pickBadge(v)].filter(Boolean);
+};
+const agentBadge = (id) => { const a = agentOf(id); return a.icon ? [agentMark(id), ` ${a.label.replace(/^\P{L}+/u, "")}`] : [a.label]; };   // icon + name, the label's emoji dropped (2026-10-22 "use the agent's own icon here too")
 async function copyText(text, btn) {   // the copy icon → a check (or a cross) for a moment
   let ok = true;
   try { await navigator.clipboard.writeText(text); }
@@ -91,15 +164,19 @@ function setQuotes(qs) {
   if (v !== ta.value) { ta.value = LS.aetherDraft = v; growSay(); }
   QUOTES = qs; LS.aetherQuotes = JSON.stringify(qs); drawDest(); drawMic();
 }
+// On a phone the focus opens the keyboard over what was just quoted: the person reads first and taps ③ when they decide to write (2026-10-27
+// "on a phone, tapping a task quotes it but does not focus the input ―― let me read first"). ✎ Edit still focuses: it is pressed to write
+const touchOnly = () => matchMedia("(hover: none) and (pointer: coarse)").matches;
+function focusSay() { if (!touchOnly()) $("#say").focus(); }
 function addQuotes(qs) {   // the same thing is quoted once (and keeps its number)
   const same = (q, x) => (q.task || x.task ? q.task === x.task : q.text === x.text && q.label === x.label);
   setQuotes([...QUOTES.filter((q) => !qs.some((x) => same(q, x))), ...qs.map((x) => { const o = QUOTES.find((q) => same(q, x)); return o && o.n ? { ...x, n: o.n } : x; })]);
   mention(qs.map((x) => QUOTES.find((q) => same(q, x))));
-  $("#say").focus();
+  focusSay();
 }
 // Every quote taken puts its @n where the cursor of ③ is, again if it was quoted before (2026-10-24 "after a clip, always insert the @ where the cursor of the message box is").
 // The textarea keeps its caret while another pane has the focus, so a 📎 pressed in the explorer or a preview lands where the person left off
-function mention(qs) { qs.filter((q) => q && q.n).forEach((q) => insertAt(q.n)); }
+function mention(qs) { qs.filter((q) => q && q.n).forEach((q) => insertAt(q.n, 0, touchOnly())); }
 function clearQuotes() {   // the ✕ of every chip at once (the 📨 To: stays): each @n in the text becomes its name, a pasted image's file goes
   const was = QUOTES;
   setQuotes([]);
@@ -148,21 +225,28 @@ async function pasteImages(e) {
     } catch (err) { alert(`The image could not be pasted: ${err.message}`); }
   }
 }
-function growSay(max = 6) {   // grow with the text; past `max` lines it scrolls inside
-  const ta = $("#say"); if (!ta.offsetParent) return;
+let COMPOSING = false;   // an IME holds marked text in ③ (compositionstart … compositionend): nothing touches the box or the page then (composerEvents)
+function growSay(max = 6, typed = false) {   // grow with the text; past `max` lines it scrolls inside. typed: a keystroke ―― written only when a line came or went
+  const ta = $("#say"); if (!ta.offsetParent || COMPOSING) return;
+  const n = ta.value.length, fewer = n < (ta._n ?? n); ta._n = n;
+  // still fits (or already scrolls inside) and nothing was deleted: no write at all, so a composition the events failed to report is not ended either
+  if (typed && !fewer && ta.style.height && (ta.style.overflowY === "auto" || ta.scrollHeight <= ta.clientHeight + 1)) return;
   const cs = getComputedStyle(ta), bd = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
   const lim = parseFloat(cs.lineHeight) * max + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + bd, st = ta.scrollTop;
   ta.style.height = "auto"; const h = ta.scrollHeight + bd;
   ta.style.height = `${Math.min(h, lim)}px`; ta.style.overflowY = h > lim + 1 ? "auto" : "hidden";
-  ta.scrollTop = document.activeElement === ta && ta.selectionEnd === ta.value.length ? ta.scrollHeight : st;
+  const to = document.activeElement === ta && ta.selectionEnd === ta.value.length ? ta.scrollHeight : st;
+  if (Math.abs(Math.min(to, ta.scrollHeight - ta.clientHeight) - ta.scrollTop) > 1) ta.scrollTop = to;
 }
+let LINKHASH = "";   // set by linkOpen while it opens a row: the #… of the link, for an app
 let CARET = null;   // [start, end] of ③ when it lost the focus; null: never placed (an @ goes at the end)
-function insertAt(n, drop = 0) {   // "@n " at the cursor (drop: the @ typed to open the menu)
+function insertAt(n, drop = 0, still = false) {   // "@n " at the cursor (drop: the @ typed to open the menu; still: the focus stays where it is, the next @ goes after this one)
   const ta = $("#say"), v = ta.value;
   let [a, b] = document.activeElement === ta || drop ? [Math.max(0, ta.selectionStart - drop), ta.selectionEnd] : CARET ? CARET.map((x) => Math.min(x, v.length)) : [v.length, v.length];
   const pre = v.slice(0, a), post = v.slice(b), ins = `${/[\w@]$/.test(pre) ? " " : ""}@${n}${/^\s/.test(post) ? "" : " "}`;
   ta.value = LS.aetherDraft = pre + ins + post;
-  ta.focus(); ta.selectionStart = ta.selectionEnd = a + ins.length;
+  const at = a + ins.length;
+  if (still) CARET = [at, at]; else { ta.focus(); ta.selectionStart = ta.selectionEnd = at; }
   growSay(); closeAt();
 }
 function addJob(j) {   // ↪ Quote on a finished job: continue that task, with the instruction (and the head of the reply) quoted
@@ -171,17 +255,17 @@ function addJob(j) {   // ↪ Quote on a finished job: continue that task, with 
   const body = `${short(text, 400)}${reply ? ` → reply: ${short(reply, 200)}` : ""}`;
   const o = QUOTES.find((q) => q.job === j.id);
   setQuotes([...QUOTES.filter((q) => q.job !== j.id && !target(q)), { label: short(text), text: body, job: j.id, ...(o && o.n ? { n: o.n } : {}) }]);
-  showLog(); mention([QUOTES.find((q) => q.job === j.id)]); $("#say").focus();
+  showLog(); mention([QUOTES.find((q) => q.job === j.id)]); focusSay();
 }
 function addInject(j) {   // ↪ Quote on a running job: what you send next goes into that conversation
   if ((j.task || "") !== ((DEST && DEST.id) || "")) openView({ id: j.task, title: j.title || j.task });
   setQuotes([...QUOTES.filter((q) => !target(q)), { label: short(j.title || j.text), text: "", inject: j.id, tid: j.task, ...(agentOf(j.agent).audio ? { audio: true } : {}) }]);
-  showLog(); $("#say").focus();
+  showLog(); focusSay();
 }
 function addQueued(j) {   // 📎 on a waiting job: what you send is added to it (it keeps its place in the queue)
   if ((j.task || "") !== ((DEST && DEST.id) || "")) openView({ id: j.task, title: j.title || j.task });
   setQuotes([...QUOTES.filter((q) => !target(q)), { label: short(String(j.text || "").trim().split("\n")[0] || j.title), text: "", append: j.id, tid: j.task }]);
-  showLog(); $("#say").focus();
+  showLog(); focusSay();
 }
 function editJob(j) {   // ✎ on a waiting job: ③ gets its text and quotes back; sending rewrites it in place
   const ta = $("#say"), text = String(j.text || "");
@@ -212,9 +296,21 @@ function drawAt() {
 async function setAgent(id, save = false) {
   const ok = INFO.agents.filter((a) => !a.disabled);
   AGENT = ok.some((a) => a.id === id) ? id : INFO.agent;
-  $("#agents").querySelectorAll("button").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.agent === AGENT)));
-  $("#send .agent").replaceChildren(agentMark(AGENT));   // arrow_upward + the agent's logo (2026-10-22 "make Send an ↑ and the agent's logo", "use the Material icon arrow_upward")
-  $("#send").title = muiPlain(`Send to ${agentOf(AGENT).label} (▾ to switch)`);
+  const parts = (agentOf(AGENT).variant || "").split(".");
+  $("#agents").querySelectorAll("button[data-agent]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.agent === AGENT && ("axis" in b.dataset ? parts[+b.dataset.axis] === b.dataset.opt
+    : !("variant" in b.dataset) || b.dataset.variant === (agentOf(AGENT).variant || "")))));
+  const v = variantOf(AGENT);   // one agent, several settings (a model each): the one picked shows beside its logo
+  // arrow_upward + the agent's logo, icons only (2026-10-22 "make Send an ↑ and the agent's logo"; 2026-12-06 "icons only"):
+  // the agent and its setting are words in the button's tooltip; an agent with no logo gets the Material SmartToy. The setting picked shows
+  // as its marks after the logo (pickBadges: Speed, Ne, the signal bars of the effort)
+  const mark = agentOf(AGENT).icon ? agentMark(AGENT) : mui("SmartToy");
+  mark.removeAttribute("title");   // the button's tooltip (agent · setting) shows, not the logo's name alone
+  // one icon of a fixed size (2026-12-06 "one agent icon of a fixed size, the setting told by small differences inside it"): the setting's marks sit small in
+  // its right corners over the logo ―― one at the bottom; two (model, effort) at the top and the bottom ―― so Send keeps one width whatever is picked
+  const marks = pickBadges(AGENT).slice(-2);
+  marks.forEach((b, k) => b.classList.add(marks.length > 1 && k === 0 ? "at-top" : "at-bottom"));
+  $("#send .agent").replaceChildren(el("span", { class: "aicon" }, mark, ...marks));
+  $("#send").title = muiPlain(`Send to ${agentOf(AGENT).label}${v ? ` · ${v.label}` : ""} (▾ to switch)`);
   $("#send").setAttribute("aria-label", $("#send").title);
   drawMic();
   if (save && AGENT !== INFO.agent) {
@@ -222,8 +318,19 @@ async function setAgent(id, save = false) {
     catch (e) { bubble("bot", `❌ Could not save the agent choice: ${e.message}`); }
   }
 }
+const variantOf = (id) => { const a = agentOf(id); return (a.variants || []).find((v) => v.id === a.variant) || null; };
+async function setVariant(id, variant) {   // the setting picked for that agent: kept by the core (config.json variant), so every tab and spawn.py send with it
+  const a = agentOf(id), was = a.variant || "";
+  a.variant = variant; setAgent(id);
+  try { await api("api/config", { variant: { agent: id, variant } }); }
+  catch (e) { a.variant = was; setAgent(id); bubble("bot", `❌ Could not save the setting: ${e.message}`); }
+}
 async function pullAgent() {   // back to this tab: another tab (or address) may have picked since
-  try { const i = await api("api/info"); INFO.agent = i.agent; if (i.agent !== AGENT) setAgent(i.agent); } catch (e) { console.error(e); }
+  try {
+    const i = await api("api/info"), moved = i.agents.some((a) => (agentOf(a.id).variant || "") !== (a.variant || ""));
+    for (const a of i.agents) agentOf(a.id).variant = a.variant;
+    INFO.agent = i.agent; if (i.agent !== AGENT || moved) setAgent(i.agent);
+  } catch (e) { console.error(e); }
 }
 const sendMenu = (open) => { $("#send-menu").hidden = !open; $("#send-more").setAttribute("aria-expanded", String(open)); if (open) $("#send-menu button").focus(); };
 async function send(mode = "") {
@@ -434,14 +541,44 @@ function srcOf(q) {   // label → where it came from (📄 path · …, 📁 pa
   const m = q.label.match(/^(📄|📁|🧩) (.+?)\/?(?: · .*)?$/);
   return m ? { path: m[2], dir: m[1] !== "📄" } : null;
 }
+function jobOf(q) {   // job:<id> in a quote's label ("… job:<id>…")
+  if (!q) return "";
+  if (q.job) return String(q.job);
+  const m = String(q.label || "").match(/\bjob:([A-Za-z0-9_-]+)/);
+  return m ? m[1] : "";
+}
+async function openJob(jid) {   // open that job's message in the conversation when it exists on this machine
+  if (!jid) return false;
+  const j = await api(`api/jobs/${encodeURIComponent(jid)}`).catch(() => null);
+  if (!j || !j.task) return false;
+  const same = DEST && DEST.id === j.task && $("#log").firstChild;
+  JUMP = j.id;
+  HILITE = ""; openView({ id: j.task, title: j.title || j.task }); showLog();
+  if (same && JUMP) { toJob(JUMP); JUMP = ""; }
+  return true;
+}
+function qpics(qs) {   // the pasted images a message quotes, drawn large under its text (2026-11-29 "show the images in the message view"): click opens the original
+  const ps = qs.map((q) => q.label.startsWith("🖼 ") && (q.text.match(PASTED) || [])[0]).filter(Boolean);
+  if (!ps.length) return null;
+  return el("div", { class: "qpics" }, ...ps.map((n) => el("img", { src: `api/paste/${n}`, alt: "", loading: "lazy", title: "Click to open the original",
+    onclick: () => window.open(`api/paste/${n}`, "_blank", "noopener"), onerror: (e) => e.target.remove() })));
+}
 function meBubble(j, task, head = "", put = true) {
   const qs = quotesOf(j.prompt || ""), src = (label, tip, go) => el("button", { type: "button", class: "src", title: tip, onclick: go }, label);
   const mk = (q, inline) => {
     const pic = q.label.startsWith("🖼 ") && (q.text.match(PASTED) || [])[0];   // a pasted image: its thumbnail while the server keeps it
+    const jid = jobOf(q);
+    let busy = false;
     return src([q.at && !inline ? `@${q.at} ` : null, pic && !inline ? el("img", { class: "qimg", src: `api/paste/${pic}`, alt: "", onerror: (e) => e.target.remove() }) : null, short(q.label, 40)],
-      `Click to show it on the right and quote it again: ${q.label}`, () => {
-        const s = srcOf(q); if (s) show(s);
-        addQuotes([{ label: q.label, text: q.text, ...(s ? { path: s.path } : {}), ...(pic ? { paste: pic } : {}) }]);
+      jid ? `Click to open this job's message (if on this machine), or show on the right and quote it again: ${q.label}` : `Click to show it on the right and quote it again: ${q.label}`,
+      async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          if (jid && await openJob(jid)) return;
+          const s = srcOf(q); if (s) show(s);
+          addQuotes([{ label: q.label, text: q.text, ...(s ? { path: s.path } : {}), ...(pic ? { paste: pic } : {}) }]);
+        } finally { busy = false; }
       });
   };
   const refs = new Map(qs.filter((q) => q.at).map((q) => [q.at, q])), body = String(j.text || ""), parts = [];
@@ -456,13 +593,14 @@ function meBubble(j, task, head = "", put = true) {
   const b = el("div", { class: "msg me" },
     task ? src(`📨 ${task.title}`, "Click to open this task", () => openView(task)) : head ? el("div", {}, head) : null,
     el("div", {}, ...parts),
+    qpics(qs),
     qs.length ? el("div", { class: "srcs" }, ...qs.map((q) => mk(q, false))) : null,
     body.trim() ? copyBtn(() => body, "Copy this message (without its quotes)", { class: "copy mcopy" }) : null);
   if (put) { stick(() => $("#log").append(b)); toEnd(); }
   return b;
 }
 const secs = (x) => { const v = Math.max(0, Math.round(x)); return v < 60 ? `${v}s` : `${v}s (${Math.floor(v / 60)}m ${v % 60}s)`; };
-const upTime = (j) => (j.started ? ` · ${secs(Date.now() / 1000 - j.started)} since start` : "");
+const upTime = (j) => (j.started ? ` · ${secs(Date.now() / 1000 - j.started)}` : "");
 const ENDED = ["done", "failed", "stopped"];
 // What one job can do, in one order for both places (2026-10-18 "put … at the end of a task with a menu behind it … the same inside the message (icons only)"):
 // 📎 quote always; waiting: ✎ edit, ⚡ parallel send; running or waiting: ⏹ stop. The … menu of a row in 📋 Tasks shows icon and words, a bubble the icons only
@@ -477,23 +615,98 @@ function jobActs(j) {
       go: async () => { const r = await approved(`api/jobs/${j.id}/parallel`, {}, "⚡ Parallel send runs it now, beside that job."); if (r && r.task) openView(r.task); return r; } }] : []),
     ...(ENDED.includes(j.state) ? [] : [{ how: "stop", icon: "⏹", label: "Stop", tip: "Stop this job", go: () => api(`api/jobs/${j.id}/stop`, {}), once: true }])];
 }
-function haltBar(j) {
-  const lock = (on) => bar.querySelectorAll("button").forEach((y) => { y.disabled = on; });
-  const btn = (a) => el("button", { type: "button", class: "hicon", "data-how": a.how, "data-kind": a.kind || null, title: a.tip, "aria-label": `${a.label}: ${a.tip}`, onclick: async (e) => {   // once: the bar stays locked after it worked (⏹ Stop); 📎 can be pressed again and again
+function askedOf(j) {   // the instruction that started this job: first line and full text (for the foot of a long reply)
+  const qs = quotesOf(j.prompt || ""), refs = new Map(qs.filter((q) => q.at).map((q) => [q.at, q])), used = new Set();
+  const body = String(j.text || "").replace(AT, (m, pre, n) => { const q = refs.get(+n); if (!q) return m; used.add(q.at); return `${pre}@${n}${q.label}`; }).trim();
+  const rest = qs.filter((q) => !used.has(q.at)).map((q) => `${q.at ? `@${q.at}` : ""}${q.label}`);
+  const full = [body, ...rest].filter(Boolean).join("\n");
+  const line = (body.split("\n").find((x) => x.trim()) || rest.join(" · ")).trim();
+  return full ? { line, full } : null;
+}
+const isPullback = (a) => (a.send || "").startsWith("⏫");
+function redoBtn(j, bar, pb) {
+  const id = j.id, k = `${id}:redo`, done = ACTED.has(k) || (pb && ACTED.has(`${id}:send`));
+  const on = (j.rating || 0) === -1 || done;
+  const tip = pb ? (pb.tip || "Not good enough: do it again with a stronger model") : "Not good enough (rated bad)";
+  return el("button", {
+    type: "button",
+    class: `hbtn rate${on ? " on" : ""}`,
+    "data-rate": "-1",
+    "aria-pressed": String(on),
+    disabled: done ? "" : null,
+    title: tip,
+    "aria-label": tip,
+    onclick: async (e) => {
+      e.stopPropagation();
+      const btn = e.currentTarget;
+      const to = (j.rating || 0) === -1 && !pb ? 0 : -1;
+      try {
+        await api(`api/jobs/${j.id}/rate`, { rating: to });
+        j.rating = to;
+        btn.classList.toggle("on", to === -1);
+        btn.setAttribute("aria-pressed", String(to === -1));
+        if (pb && pb.send) {
+          btn.disabled = true;
+          const r = await approved("api/send", { text: pb.send, task: j.task, agent: j.agent, ...(j.variant ? { variant: j.variant } : {}) }, "");
+          if (r === null) { btn.disabled = false; return; }
+          ACTED.add(k);
+          ACTED.add(`${id}:send`);
+        }
+      } catch (err) {
+        bar.append(el("span", { class: "err" }, `❌ ${err.message}`));
+      }
+    }
+  }, mui("ThumbDown"));
+}
+function haltBar(j, more = []) {   // more: running job's working status placed to the left of the button group
+  const bar = el("div", { class: "halt" });
+  const lock = (on) => bar.querySelectorAll("button:not(.askback)").forEach((y) => { y.disabled = on || y.dataset.acted === "1"; });
+  const btn = (a) => el("button", { type: "button", class: "hbtn hicon", "data-how": a.how, "data-kind": a.kind || null, title: a.tip, "aria-label": `${a.label}: ${a.tip}`, onclick: async (e) => {   // once: the bar stays locked after it worked (⏹ Stop); 📎 can be pressed again and again
     e.stopPropagation();
     if (a.once || a.how === "parallel") lock(true);
     try { if ((await a.go()) === null) return lock(false); if (a.how === "stop") bar.append(el("span", { class: "step" }, "Stopping…")); }   // null: not approved
     catch (err) { bar.append(el("span", { class: "err" }, `❌ ${err.message}`)); lock(false); }
-  } }, a.icon);
-  const bar = el("div", { class: "halt" });
-  if (j.state === "done" && j.reply) bar.append(copyBtn(() => j.reply, "Copy the reply (as Markdown)"));
-  bar.append(...jobActs(j).map(btn));
+  } }, a.icon && MUI_EMOJI[a.icon] ? mui(MUI_EMOJI[a.icon]) : (a.icon && MUI[a.icon] ? mui(a.icon) : a.icon));
+  const ask = askedOf(j);
+  const askBtn = ask ? el("button", { type: "button", class: "hbtn askback", title: `${ask.full}\n――\nClick to scroll to this message`, "aria-label": `Scroll to message: ${ask.line}`,
+    onclick: (e) => { e.stopPropagation(); toJob(j.id); } }, mui("ArrowUpward"), el("span", {}, ask.line)) : null;
+
+  const group = el("div", { class: "halt-group" });
+  if (j.state === "done") {
+    if (j.reply) group.append(copyBtn(() => j.reply, "Copy the reply (as Markdown)", { class: "hbtn copy" }));
+    const acts = j.actions || [];
+    const pb = acts.find(isPullback);
+    if (agentOf(j.agent).rate || pb) group.append(redoBtn(j, bar, pb));   // an agent that learns from 👎 (aether.json "rate") gets it on every reply
+    group.append(...jobActs(j).map(btn));
+    if (askBtn) group.append(askBtn);
+    bar.append(group, ...more);
+  } else {
+    group.append(...jobActs(j).map(btn));
+    if (j.state === "running" && agentOf(j.agent).inject && j.actions?.length) {
+      const got = actButtons(j, bar);
+      if (got) group.append(...got.btns);
+    }
+    if (askBtn) group.append(askBtn);
+    bar.append(...more, group);
+  }
   return bar;
 }
 // a step the agent cut short ends with …: click it for the whole text, again to close (2026-10-18 "the agent log in Tasks is cut short: end it with … and show it all on click")
 // the … follows the text on the same line and the whole line is the switch
 const STEPOPEN = new Set();   // "<job>:<line>" kept open through redraws (a running job redraws at every step)
+// 🖼 <path> <caption>: an agent's step that carries a picture of the workspace (an image it made while it works) shows it under the line
+// (2026-12-02 "show pictures and results in the message view"). A path outside the workspace stays text
+const STEP_IMG = /^🖼 (\S+\.(?:png|jpe?g|webp|gif))(?:\s+(.*))?$/i;
+function wsImg(path, alt) {
+  const rel = wsRel(path);
+  if (!rel) return null;
+  const img = el("img", { class: "mdimg", src: fileUrl(rel), alt: alt || rel, loading: "lazy", title: `${alt ? `${alt} ―― ` : ""}Click to open in Files: ${rel}`, onerror: (e) => e.target.remove() });
+  img.addEventListener("click", (e) => { e.stopPropagation(); if ($("#main").classList.contains("closed")) setPane("open"); setTab("files"); linkOpen(rel).catch(() => {}); });
+  return img;
+}
 function stepLine(j, t, i) {
+  const pic = STEP_IMG.exec(t), img = pic && wsImg(pic[1], pic[2]);
+  if (img) return el("div", { class: "step stepimg" }, el("div", {}, `🖼 ${pic[2] || ""}`), img);
   const many = t.includes("\n"), full = (j.fulls || {})[i] || (many ? t : "");   // a line with breaks (older ones, other agents) shows its first line and … too
   if (many) t = t.split("\n")[0];
   if (!full) return el("div", { class: "step" }, t);
@@ -506,29 +719,201 @@ function stepLine(j, t, i) {
   });
   return row;
 }
+// the agent's own progress: its latest "📋 n/N …" step ―― "📋 0/N …" is the plan before a step is done (spec/agent.md: steps)
+// (2026-10-31 "say the steps first, and after each one what comes next")
+function progressOf(lines) {
+  for (let i = (lines || []).length - 1; i >= 0; i--) {
+    const m = /^📋 (\d+)\/(\d+)/.exec(lines[i]);
+    if (m && +m[2] > 0) return { n: Math.min(+m[1], +m[2]), of: +m[2], i };
+  }
+  return null;
+}
+function progBar(p) {
+  const n = Math.min(p.n, p.of);
+  return el("span", { class: "prog", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(p.of), "aria-valuenow": String(n), title: `${n} of ${p.of} steps done` },
+    el("span", { class: "bar" }, el("i", { style: `width:${(100 * n) / p.of}%` })), `${n}/${p.of}`);
+}
+// the buttons an agent's done offered under its reply (spec/agent.md §4): copy, then open a tab, then send the next message of the task to the
+// same agent. Pressed once, the row says so and stays down (2026-11-15 "a button to pull it back to a stronger model")
+// A running job's buttons (2026-11-21 "switch to a stronger agent even while it runs"): send goes into the job as ↪, and the row comes up again
+// only when the agent offers a different set
+const ACTED = new Set();   // "<job>:<i>" pressed, kept through redraws ("<job>~<sends>:<i>" while it runs)
+// allow-retry (2026-11-28 "one modal for all of them"): allowed by the rules yet stopped by Gemini CLI's taint check ―― no permission helps,
+// the agent retries in another form. It opens the same dialog, and every permission-like button under a reply is folded into one that opens it
+const PERM_RE = /^\[(allow-once|allow-session|allow-always|allow-retry):([A-Za-z0-9_-]{16,64})\]\n[^\n]*\n([\s\S]+)$/;
+const PERM_SEEN = new Set();
+const JOB_STATE = new Map();
+let PERM_READY = false;
+function permGroupsOf(j) {
+  const groups = new Map();
+  for (const a of (j.actions || [])) {
+    const m = PERM_RE.exec(a.send || "");
+    if (!m) continue;
+    const [, scope, tok, cmd] = m;
+    const g = groups.get(tok) || { tok, cmd: cmd.trim(), once: null, session: null, always: null, retry: null };
+    if (scope === "allow-once") g.once = a;
+    else if (scope === "allow-session") g.session = a;
+    else if (scope === "allow-always") g.always = a;
+    else if (scope === "allow-retry") g.retry = a;
+    groups.set(tok, g);
+  }
+  return [...groups.values()].filter((g) => g.once || g.session || g.always || g.retry);
+}
+async function openPermDialog(j, g) {
+  const d = $("#permdlg");
+  if (!d || $("dialog[open]")) return;
+  const a = agentOf(j.agent);
+  const retryOnly = !!g.retry && !(g.once || g.session || g.always);
+  $("#permdlg-h").textContent = retryOnly ? "⚠ A command was stopped by a safety check" : "⚠ A command needs your permission";
+  $("#permwho").textContent = retryOnly
+    ? `The command ${a.label || j.agent} tried to run matches your permission rules, but Gemini CLI's safety check stopped it (a path or flag that came from earlier output). Permission cannot fix that: the agent will rewrite the command and try again.`
+    : `The command ${a.label || j.agent} tried to run was held by its policy. Choose how far to allow it to go on.`;
+  $("#permcmd").textContent = g.cmd;
+  $("#permonce").hidden = !g.once;
+  $("#permsess").hidden = !g.session;
+  $("#permalways").hidden = !g.always;
+  $("#permauto").hidden = retryOnly || INFO?.gemini_approval === "yolo";
+  $("#permretry").hidden = !g.retry;
+  const choice = await new Promise((done) => {
+    d.onclose = () => done(d.returnValue);
+    d.returnValue = "";
+    d.showModal();
+    $("#permno").focus();
+  });
+  let picked = choice === "once" ? g.once : choice === "session" ? g.session : choice === "always" ? g.always : choice === "retry" ? g.retry : null;
+  if (choice === "auto") {
+    try {
+      const res = await api("api/approval", { mode: "yolo" });
+      if (INFO) INFO.gemini_approval = res.gemini_approval;
+      picked = g.once || g.session || g.always;
+    } catch (err) {
+      bubble("bot", `❌ Could not switch to AUTO: ${err.message}`);
+      return;
+    }
+  }
+  if (!picked || !picked.send) return;
+  const id = j.id;
+  if (ACTED.has(`${id}:send`)) return;
+  try {
+    const r = await approved("api/send", { text: picked.send, task: j.task, agent: j.agent }, "");
+    if (r === null) return;
+    ACTED.add(`${id}:send`);
+    (j.actions || []).forEach((x, idx) => { if (x.send) ACTED.add(`${id}:${idx}`); });
+    document.querySelectorAll(`.msg.bot[data-jid="${id}"] .acts button`).forEach((b) => { b.disabled = true; b.dataset.acted = "1"; });
+  } catch (err) {
+    bubble("bot", `❌ Could not send the permission: ${err.message}`);
+  }
+}
+function actButtons(j, errTarget) {
+  const all = j.actions || [];
+  const acts = j.state === "done" ? all.filter((a) => !isPullback(a)) : all;
+  if (!acts.length) return null;
+  const live = j.state === "running" && agentOf(j.agent).inject;
+  const id = live ? `${j.id}~${acts.map((a) => a.send || "").join("|")}` : j.id;
+  const btns = [];
+  const permOf = new Map(permGroupsOf(j).map((g) => [g.once || g.session || g.always || g.retry, g]));   // the group's first button stands for it
+  acts.forEach((a, i) => {
+    const g = permOf.get(a);
+    if (!g && PERM_RE.test(a.send || "")) return;   // folded into its group's one button
+    const k = `${id}:${i}`, done = ACTED.has(k);
+    if (g) {   // one button, always with words: it opens the same dialog the finished job opened
+      const retryOnly = !!g.retry && !(g.once || g.session || g.always);
+      const off = done || ACTED.has(`${id}:send`) || ACTED.has(`${j.id}:send`);
+      btns.push(el("button", { type: "button", class: live ? "hbtn hact" : "act", "data-acted": off ? "1" : null, disabled: off ? "" : null,
+        title: `${retryOnly ? "Command stopped by a safety check" : "Command that needs your permission"}:\n${g.cmd}`.slice(0, 300),
+        onclick: (e) => { e.stopPropagation(); openPermDialog(j, g); } },
+        mui("GppMaybe"), retryOnly ? "See the stopped command" : "See what needs permission"));
+      return;
+    }
+    const bare = !!(a.icon && MUI[a.icon]);   // icon-only when a Material icon is given; its name and tip stay on hover
+    const cls = live ? (bare ? "hbtn hicon hact" : "hbtn hact") : (bare ? "act bare" : "act");
+    btns.push(el("button", { type: "button", class: cls,
+      "data-acted": done || (a.send && ACTED.has(`${id}:send`)) ? "1" : null,
+      disabled: done || (a.send && ACTED.has(`${id}:send`)) ? "" : null,
+      title: bare ? `${a.label}${a.tip ? `\n${a.tip}` : ""}` : a.tip || a.label, "aria-label": `${a.label}${a.tip ? `: ${a.tip}` : ""}`,
+      onclick: async (e) => {
+        e.stopPropagation();
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          if (a.copy) await navigator.clipboard.writeText(a.copy).catch(() => {});
+          if (a.open) window.open(a.open, "_blank", "noopener");
+          if (a.send) { const r = await approved("api/send", live ? { text: a.send, inject: j.id } : { text: a.send, task: a.task === "new" ? "" : a.task || j.task, agent: j.agent, ...(j.variant ? { variant: j.variant } : {}) }, ""); if (r === null) { btn.disabled = false; return; } ACTED.add(`${id}:send`); }
+          ACTED.add(k);
+          btn.dataset.acted = "1";
+          btns.forEach((y, n) => { if (a.send && acts[n].send) { y.disabled = true; y.dataset.acted = "1"; } });   // one answer per reply: the other sends go down with it
+        } catch (err) { btn.disabled = false; (errTarget || btn.parentElement).append(el("span", { class: "err" }, `❌ ${err.message}`)); }
+      } }, a.icon && MUI[a.icon] ? mui(a.icon) : null, bare ? null : a.label));
+  });
+  return { live, btns };
+}
+function replyActs(j) {
+  const got = actButtons(j);
+  if (!got) return null;
+  return el("div", { class: got.live ? "acts live" : "acts btn-group" }, ...got.btns);
+}
+// the reply streamed as 💬 steps while it came (agents that stream their text): once it is drawn whole below, the trailing 💬 steps it contains
+// would say it twice, so they go (2026-11-22 "why does it show twice"). A 💬 step the reply does not contain (said before a tool call) stays
+function echoEnd(j) {
+  const lines = j.lines || [];
+  if (j.state !== "done" || !j.reply) return lines.length;
+  const flat = (s) => s.replace(/\s+/g, ""), reply = flat(j.reply);
+  let n = lines.length;
+  while (n > 0 && lines[n - 1].startsWith("💬 ")) {
+    const piece = flat((j.fulls || {})[n - 1] || lines[n - 1].slice(2).replace(/…$/, ""));
+    if (!piece || !reply.includes(piece)) break;
+    n--;
+  }
+  return n;
+}
 function drawJob(j, b) {
-  const kids = (j.lines || []).map((t, i) => stepLine(j, t, i));
+  const kids = (j.lines || []).slice(0, echoEnd(j)).map((t, i) => stepLine(j, t, i));
   if (j.state === "queued" && RELOADING) kids.unshift(el("div", { class: "step" }, "🔁 The core swaps in its new code first (once nothing runs), then this starts"));
+  const pg = j.state === "running" && progressOf(j.lines);
+  if (pg) kids.unshift(el("div", { class: "now" }, stepLine(j, j.lines[pg.i], pg.i)));   // pinned at the top: no scrolling up a long run to see where it is
+  // running: who works and for how long sits at the left of the bottom row, followed by the joined toolbar (2026-11-21)
+  const working = j.state === "running" ? [el("span", { class: "step working" }, el("span", { class: "spin" }), ...agentBadge(j.agent), j.variant ? el("small", { class: "jvar" }, ` · ${(agentOf(j.agent).variants || []).find((v) => v.id === j.variant)?.label || j.variant}`) : null, pg ? progBar(pg) : null, el("span", { class: "up" }, upTime(j)))] : [];
   if (j.state === "queued") kids.unshift(el("div", { class: "step" }, `⏳ Waiting for this session's running task${j.pos ? ` (#${j.pos} in the session)` : ""}`));
-  else if (j.state === "running") kids.unshift(el("div", { class: "step" }, el("span", { class: "spin" }), ...agentBadge(j.agent), " is working", el("span", { class: "up" }, upTime(j))));
-  else if (j.state === "done") kids.push(fileLinks(el("div", { class: "md" }, md(j.reply || "(no reply)"))), j.cost != null ? el("div", { class: "step" }, `$${j.cost.toFixed(3)}`) : null);
+  else if (j.state === "running") { /* its "is working" goes to the bottom row (working, above) */ }
+  else if (j.state === "done") kids.push(fileLinks(el("div", { class: "md" }, md(j.reply || "(no reply)"))), replyActs(j),
+    (j.cost != null || j.note) ? el("div", { class: "step" }, [j.cost != null ? `$${j.cost.toFixed(3)}` : "", j.note || ""].filter(Boolean).join(" | ")) : null);
   else if (j.state === "stopped") kids.push(el("div", { class: "step" }, "⏹ Stopped"));
   else kids.push(el("div", { class: "err" }, `❌ ${j.error || "Failed"}`));
   if (j.state !== "done" && j.error && j.state !== "failed") kids.push(el("div", { class: "err" }, j.error));
-  kids.push(haltBar(j));
+  kids.push(haltBar(j, working));
   b.replaceChildren(...kids.filter(Boolean));
 }
 const HELLO = "AetherRSI. Write what you want done and send it (⌘Enter). Each message becomes a task and its conversation opens here; click a row in {Assignment} Tasks above to continue a task ({Visibility} To review has the ones that ended, {CheckCircle} Done the ones you marked done). Each session runs one task at a time; different sessions run side by side.";
 function setDest(t) {
   DEST = t ? { id: t.id, title: t.title } : null;
+  swapDraft(DEST ? DEST.id : "");
   if (QUOTES.some((q) => target(q) && q.tid !== (DEST && DEST.id))) setQuotes(QUOTES.filter((q) => !target(q) || q.tid === (DEST && DEST.id)));
   history.replaceState(null, "", DEST ? `#task=${encodeURIComponent(DEST.id)}` : location.pathname + location.search);
   drawDest(); post("dest", { task: DEST });
   drawTasks();
 }
+// ③ keeps one draft per conversation (2026-11-14 "a draft follows the thread it was written in";
+// 2026-11-18 "switching to a task shows its draft if it has one, else keeps the one being written"):
+// LS.aetherDraft is the open one's (LS.aetherDraftOf says whose), the others wait in LS.aetherDrafts by task id ("" = a new task).
+// Quotes are not swapped: one picked in ② still goes to the task chosen next
+function swapDraft(to) {
+  const from = LS.aetherDraftOf;
+  LS.aetherDraftOf = to;
+  if (from === undefined || from === to) return;   // the first time (a draft from before this): it stays with the conversation it opens in
+  const ta = $("#say"), all = JSON.parse(LS.aetherDrafts || "{}");
+  if (all[to]) {
+    if (ta.value.trim()) all[from] = ta.value; else delete all[from];
+    ta.value = all[to]; delete all[to];
+  } else {
+    delete all[from];
+  }
+  if (ta.value) LS.aetherDraft = ta.value; else delete LS.aetherDraft;
+  LS.aetherDrafts = JSON.stringify(all);
+  closeAt(); growSay();
+}
 function openView(t) {
-  if ((t && t.id) === (DEST && DEST.id) && $("#log").firstChild) return $("#say").focus();
-  setDest(t); sync(true, true); $("#say").focus();
+  if ((t && t.id) === (DEST && DEST.id) && $("#log").firstChild) return focusSay();
+  setDest(t); sync(true, true); focusSay();
 }
 let SYNC = 0;
 async function sync(force, fresh) {   // ① = the jobs of the open task (or the last 40 of all). Bubbles are redrawn only when their job changed
@@ -550,13 +935,24 @@ async function sync(force, fresh) {   // ① = the jobs of the open task (or the
     else if (!r.jobs.length) bubble("bot", `📨 This is the conversation of “${DEST.title}”. No messages yet ―― what you send runs in this task's session.`);
   }
   for (const j of r.jobs) {
+    const prevState = JOB_STATE.get(j.id);
+    JOB_STATE.set(j.id, j.state);
     let b = log.querySelector(`.msg.bot[data-jid="${j.id}"]`);
     if (!b) { b = bubble("bot"); b._me = meBubble(j, DEST ? null : { id: j.task, title: j.title }, "", false); log.insertBefore(b._me, b); b.dataset.jid = j.id; b.dataset.said = j.prompt; }
     else if (b.dataset.said !== j.prompt && b._me) { const nb = meBubble(j, DEST ? null : { id: j.task, title: j.title }, "", false); b._me.replaceWith(nb); b._me = nb; b.dataset.said = j.prompt; }   // ➕ / ✎ changed a queued message
     b._job = j;
-    const key = JSON.stringify([j.state, j.pos, RELOADING && j.state === "queued", j.lines.length, Object.keys(j.fulls || {}).length, j.reply, j.error, j.cost]);   // fulls: whole texts can arrive later (filled in from the agent's transcript)
+    const key = JSON.stringify([j.state, j.pos, RELOADING && j.state === "queued", j.lines.length, Object.keys(j.fulls || {}).length, j.actions || [], j.reply, j.error, j.cost, j.note || "", j.rating || 0, j.prompt || ""]);   // fulls: whole texts can arrive later (filled in from the agent's transcript)
     if (key !== b.dataset.key) { if (b.dataset.key && ENDED.includes(j.state)) treeStale = true; b.dataset.key = key; stick(() => drawJob(j, b)); }
+    const lastPending = DEST && j === r.jobs[r.jobs.length - 1];   // the newest message of the open task still waits for an answer
+    if (j.state === "done" && !ACTED.has(`${j.id}:send`) && (lastPending || (PERM_READY && !fresh && (prevState === "running" || prevState === "queued" || !prevState)))) {
+      const grp = permGroupsOf(j)[0];
+      if (grp && !PERM_SEEN.has(`${j.id}:${grp.tok}`) && (!DEST || j.task === DEST.id)) {
+        PERM_SEEN.add(`${j.id}:${grp.tok}`);
+        setTimeout(() => openPermDialog(j, grp), 50);
+      }
+    }
   }
+  PERM_READY = true;
   if (JUMP) { toJob(JUMP) || toEnd(); JUMP = ""; }   // a message picked in a listed thread: shown once its view is drawn
   else if (follow) toEnd();
   else if (redraw) log.scrollTop = top;   // reading further up: a redraw does not throw the view to the top
@@ -572,9 +968,9 @@ function mdInline(s) {
   const keep = [], put = (h) => `\u0000${keep.push(h) - 1}\u0000`, out = (x) => x.replace(/\u0000(\d+)\u0000/g, (_, i) => out(keep[i]));
   const h = esc(s).replace(/`([^`]+)`/g, (_, c) => put(fileA(c, `<code>${c}</code>`, true)))
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, t, u) => put(`<a href="${u}" target="_blank" rel="noopener">${t}</a>`))
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, t, u) => put(`<a href="${esc(reachUrl(unesc(u)))}" target="_blank" rel="noopener">${t}</a>`))
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, t, p) => { const a = fileA(p, t); return a === t ? m : put(a); })
-    .replace(/(^|[\s（(])(https?:\/\/[^\s<）)]+)/g, (_, b, u) => b + put(`<a href="${u}" target="_blank" rel="noopener">${u}</a>`))
+    .replace(/(^|[\s（(])(https?:\/\/[^\s<）)]+)/g, (_, b, u) => b + put(`<a href="${esc(reachUrl(unesc(u)))}" target="_blank" rel="noopener">${u}</a>`))
     .replace(MD_PATH, (m, b, p) => { const a = fileA(p, p); return a === p ? m : b + put(a); });
   return out(h);
 }
@@ -667,7 +1063,8 @@ function md(text) {
   for (let i = 0; i < L.length;) {
     const l = L[i];
     let m;
-    if (/^\s*```/.test(l)) { const buf = []; for (i++; i < L.length && !/^\s*```/.test(L[i]); i++) buf.push(L[i]); i++; out.append(el("pre", {}, el("code", {}, buf.join("\n")))); }
+    if (/^\s*```/.test(l)) { const buf = []; for (i++; i < L.length && !/^\s*```/.test(L[i]); i++) buf.push(L[i]); i++; const code = buf.join("\n"); out.append(el("div", { class: "mdpre" }, el("pre", {}, el("code", {}, code)), copyBtn(() => code, "Copy this block", { class: "copy pcopy" }))); }   // a prompt in a reply copies with one click (2026-11-07)
+    else if ((m = l.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)\)\s*$/)) && wsImg(m[2], m[1])) { out.append(el("div", { class: "mdimgw" }, wsImg(m[2], m[1]), m[1] ? el("div", { class: "step" }, m[1]) : null)); i++; }   // ![alt](path) on its own line: a picture of the workspace (2026-12-02)
     else if (MD_ROW.test(l)) { const rows = []; for (; i < L.length && MD_ROW.test(L[i]); i++) rows.push(L[i]); out.append(mdTable(rows)); }
     else if ((m = l.match(/^(#{1,6})\s+(.*)$/))) { out.append(mdEl(`h${Math.min(6, m[1].length + 2)}`, m[2])); i++; }
     else if (MD_HR.test(l)) { out.append(el("hr")); i++; }
@@ -704,6 +1101,8 @@ function setPanelCw(w, save) {   // ① ≥ 360px, ② ≥ 320px; double-click r
   if (save) LS.aetherCw = String(cw);
 }
 function panelControls() {
+  $("#panel-close").replaceChildren(mui("Close"));
+  $("#panel-btn").replaceChildren(mui("VerticalSplit"));
   $("#panel-close").addEventListener("click", () => setPane("closed"));
   $("#panel-btn").addEventListener("click", () => setPane("open"));
   $("#panel-full").addEventListener("click", () => setPane($("#main").classList.contains("full") ? "open" : "full"));
@@ -738,7 +1137,7 @@ const TOPEN = new Set(JSON.parse(LS.aetherThreadOpen || "[]"));   // tasks of �
 const THREADS = new Map();   // task id → {last, jobs}: a listed thread, read again when the task moves   // sessions of 👀 / ✅ unfolded by ▸ n ("check:s:…" · "done:s:…")
 const PAST_STEP = 20;
 const MORE = { check: PAST_STEP, done: PAST_STEP };   // how many session rows 👀 / ✅ show (… more adds PAST_STEP)
-const ago = (t) => { const v = Math.max(0, Date.now() / 1000 - t); return v < 60 ? "just now" : v < 3600 ? `${Math.floor(v / 60)}m ago` : v < 86400 ? `${Math.floor(v / 3600)}h ago` : `${Math.floor(v / 86400)}d ago`; };
+const ago = (t) => { const v = Math.max(0, Date.now() / 1000 - t); return v < 60 ? "now" : v < 3600 ? `${Math.floor(v / 60)}m` : v < 86400 ? `${Math.floor(v / 3600)}h` : `${Math.floor(v / 86400)}d`; };   // 5m · 3h · 2d (the date is the tooltip): the row keeps its room for the text (2026-11-03)
 const ENDWORD = { done: "done", failed: "failed", stopped: "stopped", "": "no messages" };
 // how a task or a job ended, as a Material icon (its word is the tooltip: 2026-10-24 "can the done status be shown as an icon?")
 const ENDICON = { done: "CheckCircle", failed: "Error", stopped: "StopCircle", "": "RadioButtonUnchecked" };
@@ -749,7 +1148,23 @@ const clock = (x) => { const v = Math.max(0, Math.round(x)); return v < 60 ? `${
 const since = (t) => (t ? clock(Date.now() / 1000 - t) : "");
 const SECICON = { live: "Autorenew", check: "RateReview", done: "TaskAlt" };
 const SECTION = { live: ["In progress", "What runs and what waits, bundled by session"], check: ["To review", "Ended, not marked done yet ― … › ✓ Mark done when you have looked"], done: ["Done", "Marked done ― sending to one again brings it back to 🔄"] };
-async function drawTasks() {
+// 🔄 a running row: a faint bar behind its text, as far as its latest 📋 n/N step, with a sweep running over it ―― the spinner; a session the same
+// over all its tasks. No mark before the text: the row keeps the room for the words (2026-10-31 "a faint progress bar in the background instead of
+// the pie; drop the icons and the text gets more room; animate the bar so it feels like a spinner")
+const PROG = new Map();   // running job id → {n, of} from its latest 📋 step
+const runOf = (j) => { const p = PROG.get(j.id); return j.state === "running" && p ? Math.min(p.n, p.of) / p.of : 0; };   // how far one job of 🔄 is, 0..1
+let tasksBusy = null, tasksAgain = false;
+function drawTasks() {
+  if (tasksBusy) { tasksAgain = true; return tasksBusy; }
+  tasksBusy = (async () => {
+    do {
+      tasksAgain = false;
+      await drawTasksOnce();
+    } while (tasksAgain);
+  })().finally(() => { tasksBusy = null; });
+  return tasksBusy;
+}
+async function drawTasksOnce() {
   const [q, all] = await Promise.all([api("api/queue"), api("api/tasks?all=1")]).catch(() => [null, null]);
   if (!q || !all) return;
   if (QDRAG) { QDRAG.stale = true; return; }   // a row is held: the list stays as it is until it is let go
@@ -759,6 +1174,7 @@ async function drawTasks() {
     if (!groups.has(k)) groups.set(k, { k, name: sessOf(j) ? sessName(sessOf(j)) : `💬 ${j.title || j.task}`, tip: sessOf(j) || "This task's conversation (no ref)", jobs: [] });
     groups.get(k).jobs.push(j);
   }
+  await Promise.all(q.filter((j) => j.state === "running").map((j) => api(`api/jobs/${encodeURIComponent(j.id)}?brief=1`).then((x) => { const p = x && progressOf(x.lines); p ? PROG.set(j.id, p) : PROG.delete(j.id); }).catch(() => {})));
   const live = new Set(q.map((j) => j.task)), ended = all.filter((t) => !live.has(t.id)).map((t) => ({ ...t, last: t.last || t.ts })).sort((a, b) => b.last - a.last);   // last: a server started before it existed sends none
   const bundles = (sec) => {   // 👀 / ✅: one bundle per session (a task without a ref is its own), newest first
     const m = new Map();
@@ -774,32 +1190,42 @@ async function drawTasks() {
   await Promise.all(listed.filter((t) => THREADS.get(t.id)?.last !== t.last).map((t) => api(`api/jobs?task=${encodeURIComponent(t.id)}`).then((r) => THREADS.set(t.id, { last: t.last, jobs: r.jobs })).catch(() => {})));
   if (QDRAG) { QDRAG.stale = true; return; }
   const check = bundles("check"), done = bundles("done"), nCheck = check.reduce((s, g) => s + g.tasks.length, 0), nDone = done.reduce((s, g) => s + g.tasks.length, 0), nAsk = check.filter((g) => g.tasks[0].asks).length;
-  $("#total").textContent = `${q.length} in progress${nAsk ? ` · ${nAsk} waiting for you` : ""} · ${nCheck} to review`;   // read like 📂 Files' "6 folders · 12 files"
+  // no pie for the whole in the header (2026-10-31 "the pie in the Tasks header can go, the list shows it"): #total stays empty, only the spacer that pushes ⤢ ✕ right
   const lead = (name) => (name ? el("b", {}, `${short(name, 24)} · `) : null);   // a session that is one row: its name before the text
-  const row = (j, g, one) => { const mv = j.state === "queued" && g.jobs.filter((x) => x.state === "queued").length > 1, shared = !one && g.k.startsWith("s:") && new Set(g.jobs.map((x) => x.task)).size > 1;
-    return el("div", { class: `qrow ${j.state}${one ? " solo" : ""}${mv ? " movable" : ""}${DEST && DEST.id === j.task ? " open" : ""}${HILITE === j.task ? " hit" : ""}`,
-      "data-task": j.task, "data-title": j.title, "data-job": mv ? j.id : null, "data-sess": mv ? g.k : null, role: "button", tabindex: "0",
-      title: (one && g.k.startsWith("s:") ? `${g.tip}\n` : "") + fullText(j) + (mv ? "\n― drag up or down (Alt+↑/↓) to change the order it runs in this session" : "") },   // on hover: the whole instruction with what each @n quotes (2026-10-18 "on hover over a task, show 'here, …@1📄 projects-v3/…'")
-    // one line: ▶ text… [agent icon] · 21s … (2026-10-18 "▶ a done one in Tasks … {Claude logo} · 21s…") ―― the state is a mark, its words are the tooltip
-    el("span", { class: "qst", title: j.state === "running" ? "running" : `waiting #${j.pos} in this session`, "aria-label": j.state === "running" ? "running" : `waiting #${j.pos}` }, j.state === "running" ? el("span", { class: "spin", "aria-hidden": "true" }) : [mui("HourglassEmpty", { class: "st-queued" }), String(j.pos)]),   // running is a spinner (2026-10-18 "▶ make this a spinner")
-    el("span", { class: "qtx" }, one && g.k.startsWith("s:") ? lead(g.name) : shared && j.title && j.text && j.text !== j.title ? lead(j.title) : null, ...withQuotes(j)),   // the task name only when it says more than the text
-    el("span", { class: "qmeta" }, agentMark(j.agent), j.state === "running" ? el("span", { class: "qup", "data-started": String(j.started || "") }, ` · ${since(j.started)}`) : null),
+  // a row in a bundle that would repeat the name over it (a task's own bundle) or the row above (the same task again) shows only its instruction
+  // (2026-11-03 "the queue rows of In progress line up the same name: summarize the tasks per queue")
+  const row = (j, g, one, dup = false) => { const mv = j.state === "queued" && g.jobs.filter((x) => x.state === "queued").length > 1, named = !dup && j.title && j.title !== String(j.text || "").trim().slice(0, 80);
+    const p = PROG.get(j.id), how = j.state === "running" ? (p ? `running ― ${Math.min(p.n, p.of)} of ${p.of} steps done` : "running") : `waiting #${j.pos} in this session`;
+    return el("div", { class: `qrow ${j.state}${j.state === "running" ? " bar" : ""}${one ? " solo" : ""}${mv ? " movable" : ""}${DEST && DEST.id === j.task ? " open" : ""}${HILITE === j.task ? " hit" : ""}`,
+      "data-task": j.task, "data-title": j.title, "data-job": mv ? j.id : null, "data-sess": mv ? g.k : null, role: "button", tabindex: "0", style: j.state === "running" ? `--p:${runOf(j)}` : null,
+      title: `${how}\n` + (one && g.k.startsWith("s:") ? `${g.tip}\n` : "") + fullText(j) + (mv ? "\n― drag up or down (Alt+↑/↓) to change the order it runs in this session" : "") },   // on hover: the whole instruction with what each @n quotes (2026-10-18 "on hover over a task, show 'here, …@1📄 projects-v3/…'")
+    el("span", { class: "qtx" }, one && g.k.startsWith("s:") ? lead(g.name) : null, ...(named ? [el("span", { class: "qhd" }, j.title), el("span", { class: "qsub" }, ...withQuotes(j))] : withQuotes(j))),   // the task name first when it says more than the text (the agent's {"title"} heading: 2026-11-03 "with every quote shown the heading cannot be seen")
+    el("span", { class: "qmeta" }, agentMark(j.agent), j.state === "running" ? el("span", { class: "qup", "data-started": String(j.started || "") }, since(j.started)) : null),
     dots(j.id)); };
-  const sess = (k, name, tip, n) => el("div", { class: `qsess${SFOLD.has(k) ? " shut" : ""}`, "data-sess": k, role: "button", tabindex: "0", title: `${name}\n${tip} ― click to fold or unfold` }, el("span", { class: "qsn" }, name), el("span", { class: "n" }, `· ${n}`));   // the name cut with … on one line, the count always shown
+  const sumOf = (jobs) => { const t = new Set(jobs.map((j) => j.task)).size, r = jobs.filter((j) => j.state === "running").length, w = jobs.length - r;   // the bundle in a few words: "2 tasks · 1 running · 2 waiting"
+    return [t > 1 ? `${t} tasks` : "", r ? `${r} running` : "", w ? `${w} waiting` : ""].filter(Boolean).join(" · "); };
+  const sess = (k, name, tip, jobs) => el("div", { class: `qsess bar${SFOLD.has(k) ? " shut" : ""}`, "data-sess": k, role: "button", tabindex: "0", style: `--p:${jobs.reduce((s, j) => s + runOf(j), 0) / jobs.length}`,
+    title: `${name}\n${tip}\n${sumOf(jobs)} ― click to fold or unfold\n${jobs.map((j, i) => `${i + 1}. ${String(j.text || j.title || "").trim().split("\n")[0]}`).join("\n")}` },
+    el("span", { class: "qsn" }, name), el("span", { class: "n" }, `· ${sumOf(jobs)}`));   // the name cut with … on one line, what it holds after it, its tasks as one bar
   // a row of 👀 / ✅: t is the task it opens; ids the tasks ✓ Mark done / ↩ To review acts on (a folded session: all of its tasks in this section)
   const turn = (sec, t) => sec === "check" && t.asks;   // the agent asked and waits for your answer
   const prow = (sec, t, ids, o = {}) => el("div", { class: `qrow ended${turn(sec, t) ? " asks" : ""}${o.inner ? "" : " solo"}${DEST && ids.includes(DEST.id) ? " open" : ""}${ids.includes(HILITE) ? " hit" : ""}`, "data-task": t.id, "data-title": t.title,
       "data-status": sec, "data-ids": ids.join(" "), role: "button", tabindex: "0", title: `${o.tip ? `${o.tip}\n` : ""}${t.title} ― ${turn(sec, t) ? "the agent asked you something and waits for your answer: click, read its last reply and answer in ③" : "click to open this task's conversation"}` },
-    tw(t), turn(sec, t) ? el("span", { class: "qst", title: "Waiting for your answer", "aria-label": "waiting for your answer" }, el("span", { class: "spin held", "aria-hidden": "true" }), mui("MarkChatUnread"))
-      : endMark(t.job), el("span", { class: "qtx" }, lead(o.name), t.title),
+    tw(t), sec === "check" ? closer(t) : endMark(t.job), el("span", { class: "qtx" }, lead(o.name), t.title),
     o.n ? el("button", { type: "button", class: "qn", "data-act": "unfold", "data-sess": o.key, "aria-expanded": String(SOPEN.has(o.key)), title: `${o.n} tasks in this session ― click to list them all` }, mui(SOPEN.has(o.key) ? "ArrowDropDown" : "ArrowRight"), String(o.n)) : null,
-    el("span", { class: "qmeta", title: new Date(t.last * 1000).toLocaleString() }, t.agent ? [agentMark(t.agent), ` · ${ago(t.last)}`] : ago(t.last)),
-    sec === "check" ? el("button", { type: "button", class: "qclose", "data-act": "close", "data-task": t.id, title: "Close ― mark this one task done (✅ Done › … › ↩ brings it back)", "aria-label": `Close: ${t.title}` }, mui("Check")) : null, dots(""));   // one task at a time (2026-10-24 "let Your turn close one task at a time")
+    el("span", { class: "qmeta", title: new Date(t.last * 1000).toLocaleString() }, sec === "done" ? outcomeMark(t.outcome) : null, t.agent ? agentMark(t.agent) : null, ago(t.last)), dots(""));
+  const outcomeMark = (oc) => { const o = [...OUTCOMES, ...OLD_OUTCOMES].find((x) => x.id === oc); return o ? el("span", { class: `qoc ${o.id}`, title: `${o.label}: ${o.tip}` }, mui(o.icon, { title: o.label })) : null; };
+  // 👀: the head is 👍 Good and 👎 Bad, drawn as buttons (how it ended is their tooltip); either one sends this one task alone to ✅ Done with that verdict
+  // (2026-10-24 "let Your turn close one task at a time"; 2026-11-21 "make the check button Good / Bad, the thumbs"). Your turn keeps its held spinner beside them
+  const closer = (t) => [el("span", { class: "qclose-group" }, ...OUTCOMES.slice(0, 2).map((o) => el("button", { type: "button", class: `qclose ${o.id}`, "data-act": o.id, "data-task": t.id, "aria-label": `${o.label}: ${t.title}`,
+      title: `${turn("check", t) ? "Waiting for your answer" : ENDWORD[t.job] ?? t.job} ― ${o.label}: ${o.tip}. Moves this task to ✅ Done (… › ↩ brings it back)` }, mui(o.icon)))),
+    turn("check", t) ? el("span", { class: "qst", title: "Waiting for your answer", "aria-label": "waiting for your answer" }, el("span", { class: "spin held", "aria-hidden": "true" })) : null];
   const tw = (t) => (t.turns > 1 ? el("button", { type: "button", class: "qtw", "data-act": "thread", "data-task": t.id, "aria-expanded": String(TOPEN.has(t.id)), title: `${t.turns} messages in this thread ― click to ${TOPEN.has(t.id) ? "fold them" : "list them here"}`, "aria-label": `${t.turns} messages` }, mui(TOPEN.has(t.id) ? "ArrowDropDown" : "ArrowRight"))
     : el("span", { class: "qtw", "aria-hidden": "true" }));   // keeps the column where ▸ goes
   const thread = (t) => (TOPEN.has(t.id) && t.turns > 1 ? (THREADS.get(t.id)?.jobs || []).map((j, i, js) => el("div", { class: "qrow qjob", "data-task": t.id, "data-title": t.title, "data-jid": j.id, role: "button", tabindex: "0",
       title: `${fullText(j)}${j.reply ? `\n――\n${short(String(j.reply).trim(), 300)}` : ""}` },   // on hover: the instruction and the head of its reply
-    el("span", { class: "qst", title: `${i + 1} of ${js.length}: ${j.state}` }, `${i + 1}/${js.length}`, j.state === "queued" ? mui("HourglassEmpty", { class: "st-queued" }) : endMark(j.state, "qjm")), el("span", { class: "qtx" }, String(j.text || "").trim().split("\n")[0] || "(empty)"),
+    el("span", { class: "qst", title: `${i + 1} of ${js.length}: ${ENDWORD[j.state] ?? j.state}` }, j.state === "queued" ? mui("HourglassEmpty", { class: "st-queued" }) : j.state === "running" ? el("span", { class: "spin" }) : endMark(j.state, "qjm")),   // how it ended stays an icon (2026-10-31 "the done / error icons were better before")
+    el("span", { class: "qtx" }, String(j.text || "").trim().split("\n")[0] || "(empty)"),
     el("span", { class: "qmeta", title: new Date((j.ended || j.ts) * 1000).toLocaleString() }, ago(j.ended || j.started || j.ts)))) : []);
   const head = (sec, n, extra) => el("div", { class: `qsess qsec ${sec}${SFOLD.has(sec) ? " shut" : ""}`, "data-sess": sec, role: "button", tabindex: "0", title: `${SECTION[sec][1]} ― click to fold or unfold` },
     mui(SECICON[sec]), el("span", { class: "qsn" }, SECTION[sec][0]), el("span", { class: "n" }, `· ${n}`), extra);
@@ -819,10 +1245,11 @@ async function drawTasks() {
     head("live", q.length),
     ...(SFOLD.has("live") ? [] : q.length ? [...groups.values()].flatMap((g) => g.jobs.length === 1 && g.jobs[0].state === "running"   // nothing waits in it: one row
       ? [row(g.jobs[0], g, true)]
-      : [sess(g.k, g.name, g.tip, g.jobs.length), ...(SFOLD.has(g.k) ? [] : g.jobs.map((j) => row(j, g, false)))])
+      : [sess(g.k, g.name, g.tip, g.jobs), ...(SFOLD.has(g.k) ? [] : g.jobs.map((j, i) => row(j, g, false, g.k.startsWith("t:") || g.jobs[i - 1]?.task === j.task)))])
       : [el("p", { class: "fhint" }, "Nothing runs or waits. What you send queues here, bundled by session.")]),
     ...ends("check", check, nCheck), ...ends("done", done, nDone));
   if (hk) document.querySelector(`#board .qrow${hk}`)?.focus({ preventScroll: true });
+  drawTPick();
   const m = $("#qmenu");   // an open … menu follows its row through the redraw (a running job redraws the list at every step)
   if (m && !m.hidden && m._btn && !m._btn.isConnected) {
     const nb = [...document.querySelectorAll("#board .qdots")].find((b) => b.closest(".qrow").dataset.task === m._row && (b.dataset.job || "") === (m._btn.dataset.job || ""));
@@ -840,8 +1267,48 @@ function nextReview(at, ids) {
   HILITE = ""; openView({ id: r.dataset.task, title: r.dataset.title || r.dataset.task }); showLog();
   document.querySelector(`#board .qrow.ended[data-status=check][data-task="${CSS.escape(r.dataset.task)}"]`)?.focus({ preventScroll: true });
 }
-async function markTasks(ids, status) {   // ✓ Mark done / ↩ To review: one task at a time (the store takes one per request)
-  for (const id of ids) await api(`api/tasks/${encodeURIComponent(id)}`, { status });
+async function markTasks(ids, status, outcome) {   // 👍 / 👎 / ↩ To review: one task at a time (the store takes one per request)
+  for (const id of ids) await api(`api/tasks/${encodeURIComponent(id)}`, outcome ? { status, outcome } : { status });
+}
+// why a task is marked done (2026-11-15 "ask done, cancelled or duplicate when marking it done"; 2026-11-21 "Good / Bad buttons, both
+// mark it done and are logged for an agent to score itself"): an agent may learn from it. Each one also stays in the core's marks (GET api/marks)
+const OUTCOMES = [{ id: "good", icon: "ThumbUp", label: "Good", tip: "it went well (counted as a win in the agent's record)" },
+  { id: "bad", icon: "ThumbDown", label: "Bad", tip: "it did not go well (counted as a loss)" },
+  { id: "duplicate", icon: "ContentCopy", label: "Duplicate", tip: "the same as another task (not counted either way)" }];
+const OLD_OUTCOMES = [{ id: "cancelled", icon: "Block", label: "Cancelled", tip: "dropped, or it did not work (counted as a failure)" }];   // given before 2026-11-21: still shown in ✅
+// ⌘/Ctrl + click (on a phone: … › Select) picks a task row, Shift + click takes a range; 📎 n in the header quotes them all in ③, as the
+// explorer does with files (2026-11-03 "a way to quote several tasks at once when they are selected"). While some are picked a click adds or
+// drops a row instead of opening it (a phone has no ⌘); Esc or ✕ ends it. The picks are task ids: they survive the list's redraws
+const TPICK = new Map();   // task id → title
+let TANCHOR = "";
+const taskRows = () => [...document.querySelectorAll("#board .qrow[data-task]:not(.qjob)")];
+const taskIds = () => [...new Set(taskRows().map((r) => r.dataset.task))];   // in the list's order
+function drawTPick() {
+  for (const r of taskRows()) { const on = TPICK.has(r.dataset.task); r.classList.toggle("picked", on); TPICK.size ? r.setAttribute("aria-selected", String(on)) : r.removeAttribute("aria-selected"); }
+  const b = $("#tpick"), bx = $("#tpick-box");
+  const show = !!TPICK.size;
+  if (bx) bx.hidden = !show;
+  else b.hidden = $("#tpickx").hidden = !show;
+  if (show) { b.replaceChildren(mui("AttachFile"), ` ${TPICK.size}`); b.title = b.ariaLabel = `Quote the ${TPICK.size} selected task${TPICK.size > 1 ? "s" : ""} in ③ (Esc: clear the selection)`; }
+}
+function tpickToggle(r) {
+  const t = r.dataset.task;
+  TPICK.has(t) ? TPICK.delete(t) : TPICK.set(t, r.dataset.title || t);
+  TANCHOR = t; drawTPick();
+}
+function tpickRange(r) {   // from the anchor (the last row clicked, else the open task) to this one
+  const ids = taskIds(), b = ids.indexOf(r.dataset.task), titles = new Map(taskRows().map((x) => [x.dataset.task, x.dataset.title || x.dataset.task]));
+  let a = ids.indexOf(TANCHOR || (DEST && DEST.id) || "");
+  if (b < 0) return;
+  if (a < 0) a = b;
+  TPICK.clear(); ids.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((t) => TPICK.set(t, titles.get(t)));
+  drawTPick();
+}
+function tpickClear() { if (!TPICK.size) return false; TPICK.clear(); drawTPick(); return true; }
+function quoteTasks() {   // in the list's order; a pick no longer listed (folded away) keeps its place at the end
+  const at = new Map(taskIds().map((t, i) => [t, i]));
+  addQuotes([...TPICK].sort(([p], [q]) => (at.get(p) ?? 1e9) - (at.get(q) ?? 1e9)).map(([id, title]) => ({ label: title, text: "", task: id })));
+  tpickClear();
 }
 function fullText(j) {   // the row's tooltip: the instruction in full, each @n followed by the whole name of what it quotes; quotes it does not name on their own lines
   const qs = new Map((j.quotes || []).filter((x) => x.n).map((x) => [x.n, x])), used = new Set();
@@ -875,7 +1342,9 @@ async function rowMenu(btn) {
   const j = btn.dataset.job ? jobs.find((x) => x.id === btn.dataset.job) : jobs[jobs.length - 1];   // a past row: its last message
   const ids = (r.dataset.ids || "").split(" ").filter(Boolean), many = ids.length > 1 ? ` (${ids.length})` : "";   // a row of 👀 / ✅: what ✓ / ↩ acts on
   const acts = [...(j ? jobActs(j) : [{ how: "quote", icon: "📎", label: "Quote", tip: "Quote this task in ③", go: () => addQuotes([{ label: r.dataset.title || tid, text: "", task: tid }]) }]),
-    ...(r.dataset.status === "check" ? [{ how: "done", icon: "✓", label: `Mark done${many}`, tip: "Looked at: move it to ✅ Done", go: async () => { const at = reviewRows().indexOf(r); await markTasks(ids, "done"); await drawTasks(); nextReview(at, ids); } }]
+    { how: "select", icon: TPICK.has(tid) ? "☐" : "☑", label: TPICK.has(tid) ? "Unselect" : "Select", tip: "Select it to quote several tasks at once: tap more rows, then 📎 n above the list", go: () => tpickToggle(r) },
+    ...(r.dataset.status === "check" ? OUTCOMES.map((o) => ({ how: `done-${o.id}`, icon: mui(o.icon), label: `${o.label}${many}`, tip: `Mark done: ${o.tip}`,
+      go: async () => { const at = reviewRows().indexOf(r); await markTasks(ids, "done", o.id); await drawTasks(); nextReview(at, ids); } }))
       : r.dataset.status === "done" ? [{ how: "review", icon: "↩", label: `Back to review${many}`, tip: "Move it back to 👀 To review", go: () => markTasks(ids, "doing") }] : [])];
   if (btn.dataset.job && (!j || ENDED.includes(j.state))) return drawTasks();   // it moved on meanwhile: the list is redrawn with its new state
   m.replaceChildren(...acts.map((a) => el("button", { type: "button", role: "menuitem", "data-how": a.how, title: a.tip, onclick: async (e) => {
@@ -891,7 +1360,7 @@ function placeMenu() {   // under the …, or above it near the bottom of the wi
   m.style.left = `${Math.max(4, Math.min(b.right - w, innerWidth - w - 4))}px`;
   m.style.top = `${b.bottom + 4 + h > innerHeight - 4 ? Math.max(4, b.top - 4 - h) : b.bottom + 4}px`;
 }
-function tickQueue() { document.querySelectorAll("#board .qup[data-started]").forEach((e) => { if (+e.dataset.started) e.textContent = ` · ${since(+e.dataset.started)}`; }); }
+function tickQueue() { document.querySelectorAll("#board .qup[data-started]").forEach((e) => { if (+e.dataset.started) e.textContent = since(+e.dataset.started); }); }
 // ① top: fold to one line, widen, or move the line between the tasks and the conversation (all remembered). A phone starts folded
 // The heading row works like 📂 Files': ✕ folds and turns into ▾, which opens it again (no ⤢ here: 2026-10-18 "no ⤢ on Tasks" ― the line below moves the height)
 // (the 📋 Tasks title itself does not fold: 2026-10-18 "no folding by clicking the word Tasks")
@@ -907,6 +1376,8 @@ function setTh(px, save) {   // the height of the tasks (null: back to the defau
   L.style.setProperty("--th", `${h}px`); if (save) LS.aetherTh = String(h);
 }
 function splitControls() {
+  $("#tall").replaceChildren(mui("Explore"));
+  $("#tpickx").replaceChildren(mui("Close"));
   foldTasks(LS.aetherTfold ? LS.aetherTfold === "1" : narrow());
   if (+LS.aetherTh) setTh(+LS.aetherTh);
   delete LS.aetherTfull;   // left by the ⤢ that was removed
@@ -1006,32 +1477,38 @@ function tasksEvents() {
     if (QSWALLOW) return;   // the click a drop leaves behind
     const act = e.target.closest("button[data-act]");
     if (act && act.dataset.act === "more") { MORE[act.dataset.sec] += PAST_STEP; return drawTasks(); }
-    if (act && act.dataset.act === "close") {   // ✓ on a row of 👀: that task alone goes to ✅ Done (a folded session's row: its newest task; the next one takes the row)
+    if (act && (act.dataset.act === "good" || act.dataset.act === "bad")) {   // 👍 / 👎 on a row of 👀: that task alone goes to ✅ Done (a folded session's row: its newest task; the next one takes the row)
       const row = act.closest(".qrow"), at = reviewRows().indexOf(row);
-      act.disabled = true; row.classList.add("closing");
-      try { await markTasks([act.dataset.task], "done"); } catch (err) { alert(`❌ ${err.message}`); return drawTasks(); }
-      await drawTasks(); return nextReview(at, [act.dataset.task]);
+      row.querySelectorAll(".qclose").forEach((b) => { b.disabled = true; });   // a second press before the redraw would log it twice
+      try { await markTasks([act.dataset.task], "done", act.dataset.act); } catch (err) { alert(`❌ ${err.message}`); return drawTasks(); }
+      row.classList.add("closing"); await drawTasks(); return nextReview(at, [act.dataset.task]);
     }
     if (act && act.dataset.act === "thread") { const k = act.dataset.task; TOPEN.has(k) ? TOPEN.delete(k) : TOPEN.add(k); LS.aetherThreadOpen = JSON.stringify([...TOPEN].slice(-50)); return drawTasks(); }
     if (act && act.dataset.act === "unfold") { const k = act.dataset.sess; SOPEN.has(k) ? SOPEN.delete(k) : SOPEN.add(k); LS.aetherSessOpen = JSON.stringify([...SOPEN]); return drawTasks(); }
     if (act && act.dataset.act === "alldone") {   // 👀 To review › ✓ all: everything in it is marked done (one confirm)
       const ids = (await api("api/tasks?all=1")).filter((t) => t.status !== "done" && ENDED.concat("").includes(t.job)).map((t) => t.id);
-      if (!ids.length || !confirm(`Mark all ${ids.length} tasks in To review as done?`)) return;
+      if (!ids.length || !confirm(`Mark all ${ids.length} tasks in To review as done?\nNo Good / Bad is given (a weak plus in the record). To rate one, press 👍 / 👎 on it first.`)) return;
       act.disabled = true; act.textContent = "…";
-      try { await markTasks(ids, "done"); } catch (err) { alert(`❌ ${err.message}`); }
+      try { await markTasks(ids, "done", "done"); } catch (err) { alert(`❌ ${err.message}`); }
       return drawTasks();
     }
     if (act) return rowMenu(act);   // …: the whole job is read first (the queue carries its first line only)
     const sh = e.target.closest(".qsess");
     if (sh) { const id = sh.dataset.sess; SFOLD.has(id) ? SFOLD.delete(id) : SFOLD.add(id); LS.aetherSessFold = JSON.stringify([...SFOLD]); return drawTasks(); }
     const r = e.target.closest(".qrow"); if (!r) return;
+    if (e.metaKey || e.ctrlKey || TPICK.size && !e.shiftKey) return tpickToggle(r);   // picking: a click adds or drops it (a phone has no ⌘)
+    if (e.shiftKey) return tpickRange(r);
+    TANCHOR = r.dataset.task;
     const same = DEST && DEST.id === r.dataset.task && $("#log").firstChild;   // already open: no redraw comes, so it scrolls now
     JUMP = r.dataset.jid || "";
     HILITE = ""; openView({ id: r.dataset.task, title: r.dataset.title || r.dataset.task }); showLog();
     if (same && JUMP) { toJob(JUMP); JUMP = ""; }
   };
   $("#board").addEventListener("click", go);
-  $("#board").addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && !e.target.closest("button")) { e.preventDefault(); go(e); } });
+  $("#board").addEventListener("keydown", (e) => { if ((e.key === "Enter" || e.key === " ") && !e.target.closest("button")) { e.preventDefault(); go(e); } else if (e.key === "Escape" && tpickClear()) e.preventDefault(); });
+  $("#board").addEventListener("mousedown", (e) => { if (e.shiftKey && e.target.closest(".qrow")) e.preventDefault(); });   // Shift + click picks rows, not the text
+  $("#tpick").addEventListener("click", quoteTasks);
+  $("#tpickx").addEventListener("click", tpickClear);
   const m = el("div", { id: "qmenu", class: "qmenu", role: "menu", hidden: "" });
   document.body.append(m);
   m.addEventListener("keydown", (e) => {
@@ -1060,6 +1537,13 @@ const extOf = (name) => (name.match(/\.([^./]+)$/) || ["", ""])[1].toLowerCase()
 const icon = (name) => el("span", { class: "ic" }, mui(EXT[extOf(name)] || "InsertDriveFile"));
 const kb = (n) => (n == null ? "" : n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
 const parent = (p) => p.split("/").slice(0, -1).join("/");
+// a long name gives up its middle, not its end: "Quarterly sales review (draft)_v4.pptx" → "Quarterly sales…_v4.pptx", so _v3 / _v4 stay apart.
+// The kept end is the extension plus the last short piece after _ - space or （; with none, its last 4 characters
+const nmEl = (n, attrs = {}) => {
+  const d = n.lastIndexOf("."), ext = d > 0 && n.length - d <= 7 ? n.slice(d) : "", stem = n.slice(0, n.length - ext.length);
+  const seg = /[_\-\s（(][^_\-\s（(]{1,10}$/.exec(stem), cut = stem.length - (seg ? seg[0].length : Math.min(4, stem.length));
+  return el("span", { class: "nm mid", ...attrs }, el("span", { class: "nh" }, stem.slice(0, cut)), el("span", { class: "nt" }, stem.slice(cut) + ext));
+};
 const fileUrl = (p) => `files/${p.split("/").map(encodeURIComponent).join("/")}`;
 async function kids(dir) {
   if (!KIDS.has(dir)) KIDS.set(dir, await api(`api/files?path=${encodeURIComponent(dir)}`));
@@ -1071,7 +1555,7 @@ function drawTree() {
     const open = r.dir && OPEN.has(r.path) && KIDS.has(r.path);
     const sel = PICK.size ? PICK.has(r.path) : CUR && r.path === CUR.path;
     out.push(el("div", { class: `frow${r.dir ? " dir" : ""}${sel ? " sel" : ""}${r.path === FOCUS ? " focus" : ""}`, "aria-selected": PICK.size ? String(sel) : null, role: "treeitem", "data-path": r.path, title: r.path, "aria-expanded": r.dir ? String(open) : null },
-      ...Array.from({ length: depth }, () => el("span", { class: "ig" })), el("span", { class: "tw" }), r.dir ? (r.app ? el("span", { class: "fapp" }, "🧩") : null) : icon(r.name), el("span", { class: "nm" }, r.name), star(isFav(r.path))));
+      ...Array.from({ length: depth }, () => el("span", { class: "ig" })), el("span", { class: "tw" }), r.dir ? (r.app ? el("span", { class: "fapp" }, "🧩") : null) : icon(r.name), nmEl(r.name), star(isFav(r.path))));
     out[out.length - 1]._r = r;
     if (open) walk(r.path, depth + 1);
   });
@@ -1080,8 +1564,8 @@ function drawTree() {
   $("#frows").setAttribute("aria-multiselectable", "true");
   const b = $("#fpick");
   b.hidden = !PICK.size;
-  if (PICK.size) { b.replaceChildren(...lead(`📎 ${PICK.size}`)); b.title = b.ariaLabel = `Quote the ${PICK.size} selected in ③ (Esc: clear the selection)`; }
-  drawFav();
+  if (PICK.size) { b.replaceChildren(mui("AttachFile"), ` ${PICK.size}`); b.title = b.ariaLabel = `Quote the ${PICK.size} selected in ③ (Esc: clear the selection)`; }
+  drawFav(); drawHist();
 }
 // ★ Favorites: rows starred in the tree stay listed above it (2026-10-25 "favorites in the EXPLORER"). The core keeps them per workspace
 // (config favorites, 2026-10-26 "sync them across devices"): the phone and the desktop see the same stars; the open folders and the widths stay per browser.
@@ -1111,19 +1595,39 @@ async function favToggle(r) {
   drawTree();
 }
 function drawFav() {
-  const box = $("#ffav"); box.hidden = !FAV.length;
-  box.replaceChildren(...(FAV.length ? [el("div", { class: "fx-sub" }, mui("Star"), "FAVORITES")] : []), ...FAV.map((f) => {
+  $("#ffav").replaceChildren(...(FAV.length ? [] : [el("p", { class: "fhint" }, "Star a row (", mui("StarBorder", { class: "inl" }), ") to keep it here.")]), ...FAV.map((f) => {
     const name = f.path.split("/").pop(), gone = GONE.has(f.path);
     return el("div", { class: `frow ffrow${f.dir ? " dir" : ""}${gone ? " gone" : ""}${CUR && CUR.path === f.path ? " sel" : ""}`, role: "treeitem", "data-path": f.path, title: gone ? `${f.path} (no longer there)` : f.path },
-      f.dir ? el("span", { class: "ic" }, mui("Folder")) : icon(name), el("span", { class: "nm" }, name), el("span", { class: "fwhere" }, parent(f.path)), star(true));
+      f.dir ? el("span", { class: "ic" }, mui("Folder")) : icon(name), nmEl(name), el("span", { class: "fwhere" }, parent(f.path)), star(true));
   }));
 }
 async function favOpen(path) {   // the row as its folder lists it now
   const r = ((await kids(parent(path)).catch(() => null))?.items || []).find((x) => x.path === path);
-  if (!r) { GONE.add(path); return drawFav(); }
+  if (!r) { GONE.add(path); drawFav(); return drawHist(); }
   GONE.delete(path); pickClear(); ANCHOR = path;
-  await openRow(r); reveal(path).catch(() => {});
+  if ((await openRow(r)) === false) return;
+  reveal(path).catch(() => {});
 }
+// History: the files and apps opened last, newest first (2026-11-05 "EXPLORER expandable into FAVORITES, HISTORY, DOCUMENTS"). Kept per workspace in
+// this browser, read again on each add so two tabs do not drop each other's. A row opens as a ★ does: from its folder as it lists it now
+const HIST_MAX = 20;
+let HIST = [];   // [{path, dir}] dir: an app (a folder)
+function histAll() { try { return JSON.parse(LS.aetherHist || "{}"); } catch { return {}; } }
+function histLoad() { HIST = INFO ? histAll()[INFO.workspace_path] || [] : []; }
+function histPut(list) { const all = histAll(); all[INFO.workspace_path] = HIST = list; LS.aetherHist = JSON.stringify(all); }
+function histAdd(c) { if (!INFO || c.kind === "dir") return; histLoad(); histPut([{ path: c.path, dir: c.kind === "app" }, ...HIST.filter((h) => h.path !== c.path)].slice(0, HIST_MAX)); }
+function drawHist() {
+  $("#fhclear").disabled = !HIST.length;
+  $("#fhist").replaceChildren(...(HIST.length ? [] : [el("p", { class: "fhint" }, "Files you open show here.")]), ...HIST.map((h) => {
+    const name = h.path.split("/").pop(), gone = GONE.has(h.path);
+    return el("div", { class: `frow ffrow${gone ? " gone" : ""}${CUR && CUR.path === h.path ? " sel" : ""}`, role: "treeitem", "data-path": h.path, "data-dir": h.dir ? "1" : null, title: gone ? `${h.path} (no longer there)` : h.path },
+      h.dir ? el("span", { class: "ic" }, mui("Extension")) : icon(name), nmEl(name), el("span", { class: "fwhere" }, parent(h.path)), star(isFav(h.path)));
+  }));
+}
+// The three parts fold at their header; which are folded stays in this browser
+const SHUT = new Set(JSON.parse(LS.aetherShut || "[]"));
+function secDraw() { document.querySelectorAll("#ftree .fsec").forEach((x) => { const shut = SHUT.has(x.dataset.sec); x.classList.toggle("shut", shut); x.querySelector(".fsec-t").setAttribute("aria-expanded", String(!shut)); }); }
+function secToggle(k) { SHUT.has(k) ? SHUT.delete(k) : SHUT.add(k); LS.aetherShut = JSON.stringify([...SHUT]); secDraw(); }
 const shown = () => [...document.querySelectorAll("#frows .frow")];
 function pickToggle(row) {   // ⌘/Ctrl + click: the row the person was on comes along, as in VS Code
   const at = shown().find((x) => x.dataset.path === FOCUS);
@@ -1167,60 +1671,112 @@ function crumb(path) {   // workspace › a › b (click to open that folder in 
   parts.forEach((p, i) => c.append(el("span", { class: "sep" }, "›"), i === parts.length - 1 ? el("b", {}, p) : fbtn(p, () => { view(false); const d = parts.slice(0, i + 1).join("/"); reveal(d, true); openDir(d); })));
   return c;
 }
-function bar(path, ...acts) { $("#fbar").replaceChildren(fbtn("← Explorer", () => { view(false); toFocus(); }, { class: "fback" }), crumb(path), el("div", { class: "facts" }, navBox(), ...acts, el("span", { class: "fext", role: "group", "aria-label": "Controls of the open page" }))); }
+function groupBar(nodes) {   // join contiguous plain buttons into .facts-group; keep ▼ split buttons (.fsplit) and non-button controls separate
+  const out = [];
+  let run = [];
+  const flush = () => { if (run.length) { out.push(el("div", { class: "facts-group", role: "group" }, ...run)); run = []; } };
+  for (const n of nodes) {
+    if (!n) continue;
+    if (n.tagName === "BUTTON") run.push(n);
+    else { flush(); out.push(n); }
+  }
+  flush();
+  return out;
+}
+function placeFmenu(menu) {   // flip to left-aligned when right-aligned would clip past the left edge (e.g., narrow mobile screens)
+  menu.classList.remove("flip");
+  if (menu.getBoundingClientRect().left < 8) menu.classList.add("flip");
+}
+function bar(path, ...acts) {
+  $("#fbar").replaceChildren(
+    fbtn(mui("ArrowBack"), () => { view(false); toFocus(); }, { class: "fback", title: "Back to Explorer", "aria-label": "Back to Explorer" }),
+    crumb(path),
+    el("div", { class: "facts" }, navBox(), ...groupBar(acts), el("span", { class: "fext", role: "group", "aria-label": "Controls of the open page" })));
+}
 // The page's own controls (spec/custom.md §3.1): text only, a few of them, and they die with the frame that sent them. The core's own (← → 📎 🔄) stay put
 function extBar(items) {
   const box = $("#fbar .fext"); if (!box) return;
   const str = (v, n) => String(v ?? "").slice(0, n), fire = async (x, value = "", full = x.full) => {
-    if (full && FRAME && !document.fullscreenElement) { try { await FRAME.requestFullscreen(); FULL = FRAME; FRAME.focus(); } catch { /* the page still hears the click */ } }
+    if (full && FRAME && !document.fullscreenElement) { try { await FRAME.requestFullscreen(); FULL = FRAME; FRAME.focus(); } catch { pseudoFull(true); } }   // no Fullscreen API (iPhone Safari): the frame covers the window instead
     post("bar", { id: x.id, value });
   };
-  box.replaceChildren(...(Array.isArray(items) ? items : []).slice(0, 6).filter((x) => x && typeof x.id === "string").map((x) => {
+  const nodes = (Array.isArray(items) ? items : []).slice(0, 6).filter((x) => x && typeof x.id === "string").map((x) => {
     const opts = (Array.isArray(x.options) ? x.options : []).slice(0, 12).filter((o) => o && typeof o === "object")
       .map((o) => ({ head: o.head != null ? str(o.head, 24) : null, value: str(o.value, 60), label: str(o.label, 24), icon: str(o.icon, 40), title: str(o.title, 200) || null, full: "full" in o ? !!o.full : !!x.full }));
     const label = str(x.label, 24), title = str(x.title, 200) || null, off = x.disabled ? "" : null;
     const words = (t, ic) => (ic && MUI[ic] ? [mui(ic, { class: t ? "lead" : "" }), t] : t);   // "icon": a Material name (spec/custom.md §3.1) ―― a head emoji in the label works too
     if (x.select) return el("label", { class: "fsel", title }, label || x.icon ? el("span", { class: "lbl" }, words(label, str(x.icon, 40))) : null,
       el("select", { "aria-label": label || title || x.id, disabled: off, onchange: (e) => fire(x, e.target.value, false) }, ...opts.filter((o) => o.head == null).map((o) => el("option", { value: o.value, title: o.title, selected: o.value === str(x.value, 60) ? "" : null }, o.label))));
-    const main = fbtn(words(label, str(x.icon, 40)) || x.id, () => fire(x), { title, disabled: off, class: x.primary ? "primary" : null, "aria-label": title && !/\p{L}/u.test(label) ? title : null });   // an icon-only label (📎) is named by its title
+    const [leadIc, rest] = muiLead(label, str(x.icon, 40));
+    const ic = leadIc || (x.id === "clear" ? mui("Close") : null);
+    const plain = (rest || label || x.id).trim();
+    const tip = title ? (plain && !title.includes(plain) ? `${plain} — ${title}` : title) : plain;
+    let body, iconOnly = false;
+    if (ic) {
+      const mNum = x.id === "quote" && /^(\d+)/.exec(plain);
+      if (mNum) body = [ic, ` ${mNum[1]}`];
+      else if (/\d/.test(plain)) body = [ic, plain];
+      else { body = ic; iconOnly = true; }
+    } else body = label || x.id;
+    const pressed = typeof x.pressed === "boolean" ? String(x.pressed) : null;   // a toggle says its state (spec/preview.md: bar items)
+    const cls = [x.primary ? "primary" : "", iconOnly ? "ficon" : ""].filter(Boolean).join(" ") || null;
+    const main = fbtn(body, () => fire(x), { title: tip, disabled: off, class: cls, "aria-label": tip, "aria-pressed": pressed });
     if (!opts.length) return main;
     const menu = el("div", { class: "fmenu", role: "menu", hidden: "" }, ...opts.map((o) => (o.head != null ? el("div", { class: "fmhead", role: "presentation" }, o.head)
       : fbtn([el("span", { class: "fml" }, words(o.label, o.icon)), o.title ? el("small", {}, o.title) : null], () => { menu.hidden = true; fire(x, o.value, o.full); }, { role: "menuitem" }))));
-    return el("span", { class: "fsplit" }, main, fbtn("▾", () => { const was = menu.hidden; document.querySelectorAll("#fbar .fmenu").forEach((m) => { m.hidden = true; }); menu.hidden = !was; },
-      { class: "fmore", "aria-haspopup": "menu", "aria-label": `${label || x.id}: more`, disabled: off }), menu);
-  }));
+    return el("span", { class: "fsplit" }, main, fbtn(mui("ArrowDropDown"), () => { const was = menu.hidden; document.querySelectorAll("#fbar .fmenu").forEach((m) => { m.hidden = true; }); menu.hidden = !was; if (!menu.hidden) placeFmenu(menu); },
+      { class: "fmore", "aria-haspopup": "menu", title: `${plain}: more`, "aria-label": `${plain}: more`, disabled: off }), menu);
+  });
+  box.replaceChildren(...groupBar(nodes));
 }
 let FULL = null;   // the frame a "full" control put in full screen: tell it when it leaves (Esc)
+// 2026-10-29 "can I present full screen on a phone turned sideways?": iPhone Safari has no element Fullscreen API (only <video>), so ▶ ran inside the small panel.
+// Then the frame is laid over the whole window (body.pfull, iframe.pfull, 100dvh) until the page ends its show (the "fullscreen" off message below).
+// 2026-10-29 "turned sideways, the tabs show and it is not full screen": a page cannot hide Safari's own bars (only a home-screen app has none: the
+// manifest in index.html). What it can take is the strips beside the notch: viewport-fit=cover while it covers the window, the frame padded by the safe area
+function pseudoFull(on) {
+  if (on && !FRAME) return;
+  const vp = document.querySelector('meta[name="viewport"]'), fit = ", viewport-fit=cover";
+  if (vp) vp.content = vp.content.replace(fit, "") + (on ? fit : "");
+  document.body.classList.toggle("pfull", on);
+  document.querySelectorAll("iframe.pfull").forEach((f) => f.classList.remove("pfull"));
+  if (on) { FRAME.classList.add("pfull"); FULL = FRAME; FRAME.focus(); } else if (FULL && !document.fullscreenElement) FULL = null;
+}
 document.addEventListener("fullscreenchange", () => { if (FULL && !document.fullscreenElement) { if (FULL === FRAME) post("fullscreen", { on: false }); FULL = null; } });
 document.addEventListener("click", (e) => { if (!e.target.closest("#fbar .fsplit")) document.querySelectorAll("#fbar .fmenu").forEach((m) => { m.hidden = true; }); });
-// Links inside a preview (page → core "file.open") keep a history: ← → in the bar. Anything else that opens a file or folder clears it
+// Links inside a preview (page → core "file.open") and the rows of an open folder keep a history: ← → in the bar (2026-10-31 "a picture opened
+// from the thumbnails has no way back"). Anything else that opens a file or folder clears it. A folder comes back where it was scrolled to
 const NAV = { back: [], fwd: [], top: 0, going: false };
-const here = () => CUR && { path: CUR.path, dir: CUR.kind === "dir", app: CUR.kind === "app" ? CUR.app : null, top: CUR.kind === "file" ? NAV.top : 0 };
+const here = () => CUR && { path: CUR.path, dir: CUR.kind === "dir", app: CUR.kind === "app" ? CUR.app : null, ...(CUR.hash ? { hash: CUR.hash } : {}), top: CUR.kind === "file" ? NAV.top : CUR.kind === "dir" ? $(".fmain").scrollTop : 0 };
 function navBox() {
   const b = el("span", { class: "fnav", role: "group", "aria-label": "Link history", hidden: NAV.back.length || NAV.fwd.length ? null : "" },
-    fbtn("←", () => navGo("back"), { class: "ficon", title: "Back", "aria-label": "Back", disabled: NAV.back.length ? null : "" }),
-    fbtn("→", () => navGo("fwd"), { class: "ficon", title: "Forward", "aria-label": "Forward", disabled: NAV.fwd.length ? null : "" }));
+    fbtn(mui("ArrowBack"), () => navGo("back"), { class: "ficon", title: "Back", "aria-label": "Back", disabled: NAV.back.length ? null : "" }),
+    fbtn(mui("ArrowForward"), () => navGo("fwd"), { class: "ficon", title: "Forward", "aria-label": "Forward", disabled: NAV.fwd.length ? null : "" }));
   return b;
 }
 const navDraw = () => { const b = $("#fbar .fnav"); if (b) b.replaceWith(navBox()); };
 async function navGo(dir) {
-  const to = NAV[dir].pop(), from = here();
+  const to = NAV[dir][NAV[dir].length - 1], from = here();
   if (!to) return;
+  if (CUR && CUR.kind === "file" && to.path === CUR.path && !to.dir) { NAV[dir].pop(); (dir === "back" ? NAV.fwd : NAV.back).push(from); NAV.top = to.top; post("scroll.to", { top: to.top }); return navDraw(); }   // a jump inside the same file
+  if (!(await leaveApp(to.app ? "app" : to.dir ? "dir" : "file", to.path))) return;
+  NAV[dir].pop();
   (dir === "back" ? NAV.fwd : NAV.back).push(from);
-  if (CUR && CUR.kind === "file" && to.path === CUR.path && !to.dir) { NAV.top = to.top; post("scroll.to", { top: to.top }); return navDraw(); }   // a jump inside the same file
   NAV.going = true;
-  try { await (to.app ? openApp(to.path, to.app) : to.dir ? openDir(to.path) : openFile(to.path, { top: to.top })); reveal(to.path).catch(() => {}); } finally { NAV.going = false; }
+  try { await (to.app ? openApp(to.path, to.app, to.hash || "") : to.dir ? openDir(to.path).then(() => { $(".fmain").scrollTop = to.top || 0; }) : openFile(to.path, { top: to.top })); reveal(to.path).catch(() => {}); } finally { NAV.going = false; }
 }
-async function linkOpen(rel, hash) {   // page → core "file.open": a workspace path the page resolved. Folder or file, through the guarded API
+async function linkOpen(rel, hash, push = true) {   // page → core "file.open": a workspace path the page resolved. Folder or file, through the guarded API
   const from = here();
-  if (CUR && CUR.kind === "file" && rel === CUR.path) { NAV.back.push(from); NAV.fwd = []; return navDraw(); }   // #anchor in the same file: the page scrolls itself
+  if (CUR && CUR.kind === "file" && rel === CUR.path) { if (push && from) { NAV.back.push(from); NAV.fwd = []; navDraw(); } return; }   // #anchor in the same file: the page scrolls itself
   const name = rel.split("/").pop(), d = await api(`api/files?path=${encodeURIComponent(parent(rel))}`), r = d.items.find((x) => x.name === name);
   if (!r) throw new Error("not found");
-  NAV.going = true;
-  try { await openRow(r); } finally { NAV.going = false; }
-  NAV.back.push(from); NAV.fwd = []; navDraw(); reveal(rel, !!r.dir).catch(() => {});
+  NAV.going = push;
+  LINKHASH = hash ? String(hash).replace(/^#/, "") : "";   // an app opened from a link gets it in its "open" message (2026-11-03 deep links)
+  try { if ((await openRow(r)) === false) return; } finally { NAV.going = false; LINKHASH = ""; }
+  if (push && from) { NAV.back.push(from); NAV.fwd = []; }
+  navDraw(); reveal(rel, !!r.dir).catch(() => {});
 }
-function setCur(c) { if (!NAV.going) { NAV.back = []; NAV.fwd = []; } NAV.top = 0; CUR = c; LS.aetherCur = JSON.stringify(c); FOCUS = c.path; drawTree(); view(true); $(".fmain").classList.toggle("frame", c.kind !== "dir"); $(".fmain").scrollTop = 0; }
+function setCur(c) { if (!NAV.going) { NAV.back = []; NAV.fwd = []; } NAV.top = 0; CUR = c; LS.aetherCur = JSON.stringify(c); histAdd(c); FOCUS = c.path; drawTree(); view(true); $(".fmain").classList.toggle("frame", c.kind !== "dir"); $(".fmain").scrollTop = 0; }
 const folderQuote = (path, app) => ({ label: `${app ? "🧩" : "📁"} ${path}/`, text: "", path, rules: app && app.rules ? `${path}/${app.rules}` : "" });
 const quoteFolder = (path, app) => addQuotes([folderQuote(path, app)]);
 const absPath = (path) => (path ? `${INFO.workspace_path}/${path}` : INFO.workspace_path);   // to paste into a terminal or another chat
@@ -1258,31 +1814,137 @@ async function zipGet(path, app, history = true) {   // the name in the URL and 
   const a = el("a", { href: `api/zip/${encodeURIComponent(zipName(path))}?path=${encodeURIComponent(path)}&force=1${h}`, download: zipName(path) });
   document.body.append(a); a.click(); a.remove();
 }
-// An app that names its past data (aether.json "history") gets ▾ at the edge of ⬇: with it, or without it and its venvs ―― to try the app
-// elsewhere, where the venvs are made again
+// A folder gets ▾ at the edge of ⬇: Push / Pull of the repository it is in ―― a listed one, or a clone of its own (the core's too: its
+// own git settings and credentials, nothing in settings.json); not in one yet: ⚙ › Extensions › New repo opens with it. An app's ▾ also
+// downloads with its past data or without it and its venvs (aether.json "history"), to try the app elsewhere where the venvs are made again
+let LINK_ASK = null;   // {source, url}: the form ⚙ › Extensions opens with (after the GitHub sign-in, when there is none)
+async function appGit(path, op) {
+  try {
+    let w = await api(`api/settings/where?path=${encodeURIComponent(path)}`);
+    if (!w.name && w.inside) w = await api(`api/settings/where?path=${encodeURIComponent(w.inside)}`);   // inside another clone: that clone is what is linked
+    if (!w.name && w.clone) return cloneGit(path, w.clone, op);
+    if (!w.name) { LINK_ASK = { source: w.path, url: w.origin || "", candidates: w.candidates || [] }; return wsDialog(false, "ext"); }
+    if (w.mirror) {   // the folder is copied into the repository's clone (w.mirror.to) and pushed; Pull brings what changed there back
+      const to = `${w.repo}${w.mirror.to ? ` (${w.mirror.to}/)` : ""}`;
+      const msg = op === "push" ? prompt(`Copy ${w.mirror.from} into ${to} and push.\nCommit message:`, `Update ${w.mirror.from.split("/").pop()}`) : "";
+      if (op === "push" && msg === null) return;
+      const r = await api("api/settings/mirror", { path, op, message: (msg || "").trim() });
+      if (op === "pull") { refreshTree().catch(() => {}); return alert(r.files ? `Pulled ${to}: ${r.files} file(s) changed in ${w.mirror.from}` : `Nothing new in ${to}`); }
+      return alert(r.pushed ? `Pushed ${w.mirror.from} to ${to} (${r.committed} file(s))` : `Nothing to push: ${to} has ${w.mirror.from} as it is`);
+    }
+    if (op === "pull") {
+      const r = await api("api/settings/sync", { name: w.name, wait: true }), row = (r.extensions || []).find((x) => x.name === w.name);
+      if (row?.state === "failed") throw new Error(row.message || "Pull failed");
+      refreshTree().catch(() => {}); refreshInfo().catch(() => {});
+      return alert(`Pulled ${w.repo}`);
+    }
+    const n = (w.git?.changed || []).length, ahead = w.git?.ahead || 0;
+    if (!n && !ahead && w.git?.upstream) return alert(`Nothing to push: ${w.repo} has everything here`);
+    const msg = n ? prompt(`${n} changed file(s) go to ${w.repo}.\nCommit message:`, "") : "";
+    if (n && !(msg || "").trim()) return;
+    const r = await api("api/settings/push", { name: w.name, message: (msg || "").trim() });
+    alert(`Pushed ${r.pushed} commit(s) to ${w.repo}`);
+  } catch (x) { alert(`${op === "pull" ? "Pull" : "Push"}: ${x.message}`); }
+}
+async function cloneGit(path, c, op) {   // a clone of its own: Pull merges its upstream in, Push commits and pushes where git pushes
+  const where = c.root || "the workspace";
+  if (op === "pull") {
+    const r = await api("api/git/pull", { path });
+    const p = r.pull;
+    refreshTree().catch(() => {}); refreshInfo().catch(() => {});
+    let say = !p.pulled ? `${where}: already up to date with ${c.upstream}` : `Pulled ${p.pulled} commit${p.pulled > 1 ? "s" : ""} from ${c.upstream} into ${where}${p.merged ? " (merged)" : ""}`;
+    if (p.stash_conflict) say += "\nYour edits did not go back cleanly: see git stash list in the clone.";
+    if (!r.core.changed) return alert(say);
+    if (r.core.auto_reload) return alert(`${say}\nThe core's own code came with it: --reload swaps it in.`);
+    if (!r.core.can_restart) return alert(`${say}\nThe core's own code came with it: restart AetherRSI to run it.`);
+    if (!confirm(`${say}\n\nThe core's own code came with it. Restart AetherRSI now to run it?\nRunning agent jobs are kept alive.`)) return;
+    await api("api/settings/core/restart", {});
+    return setTimeout(() => location.reload(), 2500);
+  }
+  if (c.push_blocked) return alert(`Push: ${c.push_blocked}`);
+  const n = (c.changed || []).length;
+  if (!n && !c.ahead) return alert(`Nothing to push: ${c.push_to} has everything in ${where}`);
+  let msg = "";
+  if (n) {
+    const list = c.changed.slice(0, 15).join("\n") + (n > 15 ? `\n… and ${n - 15} more` : "");
+    msg = prompt(`Commit these ${n} file(s) of ${where} and push them to\n${c.push_to} (${c.push_url})?\n\n${list}\n\nCommit message:`, c.commit_message || "");
+    if (msg === null) return;
+    if (!msg.trim()) return alert("Push: a commit message is needed");
+  } else if (!confirm(`Push ${c.ahead} commit(s) of ${where} to\n${c.push_to} (${c.push_url})?`)) return;
+  const r = await api("api/git/push", { path, message: msg.trim() });
+  alert(r.push.pushed ? `Pushed ${r.push.pushed} commit${r.push.pushed > 1 ? "s" : ""} to ${c.push_to}` : "Nothing to push");
+}
 function zipBtn(path, app, attrs = {}) {
   const go = (history) => zipGet(path, app, history).catch((err) => alert(err.message));
-  const main = fbtn("⬇", () => go(true), { class: "ficon", title: `Download this ${app ? "app" : "folder"} as ${zipName(path)}`, "aria-label": `Download this ${app ? "app" : "folder"} as zip`, ...attrs });
-  if (!app || !(app.history || []).length) return main;
-  const item = (id, words, small, history) => fbtn([el("span", { class: "fml" }, words), el("small", {}, small)], () => { menu.hidden = true; go(history); }, { role: "menuitem", id });
+  const main = fbtn(mui("Download"), () => go(true), { class: "ficon", title: `Download this ${app ? "app" : "folder"} as ${zipName(path)}`, "aria-label": `Download this ${app ? "app" : "folder"} as zip`, ...attrs });
+  const item = (id, icon, words, small, run) => fbtn([el("span", { class: "fml" }, mui(icon), words), el("small", {}, small)], () => { menu.hidden = true; run(); }, { role: "menuitem", id });
+  const hist = (app?.history || []).length;
   const menu = el("div", { class: "fmenu fzipm", role: "menu", hidden: "" },
-    item("fzipwith", "With past data", "everything in the folder", true),
-    item("fzipwithout", "Without past data", `leaves out ${app.history.join(", ")} and venvs (made again where it goes)`, false));
-  return el("span", { class: "fsplit" }, main, fbtn("▾", () => { const was = menu.hidden; document.querySelectorAll("#fbar .fmenu").forEach((m) => { m.hidden = true; }); menu.hidden = !was; },
-    { class: "fmore", id: `${attrs.id || "fzip"}more`, "aria-haspopup": "menu", title: "Download with or without its past data", "aria-label": "Download with or without its past data" }), menu);
+    ...(hist ? [item("fzipwith", "Download", "With past data", "everything in the folder", () => go(true)),
+      item("fzipwithout", "Download", "Without past data", `leaves out ${app.history.join(", ")} and venvs (made again where it goes)`, () => go(false))] : []),
+    item("fgitpush", "Upload", "Push", "send what changed to its Git repository (none yet: make or link one)", () => appGit(path, "push")),
+    item("fgitpull", "Sync", "Pull", "bring in what its Git repository has new", () => appGit(path, "pull")));
+  const told = async () => {   // what Push / Pull would do here, said in the menu when it opens (a clone of its own: from its git settings, no network)
+    try {
+      const w = await api(`api/settings/where?path=${encodeURIComponent(path)}`), c = w.clone;
+      if (!c) return;
+      const n = (c.changed || []).length, out = [c.ahead && `${c.ahead} commit${c.ahead > 1 ? "s" : ""}`, n && `${n} changed file${n > 1 ? "s" : ""}`].filter(Boolean).join(" · ");
+      menu.querySelector("#fgitpush small").textContent = c.push_blocked ? `off here: ${c.push_blocked}` : out ? `${out} → ${c.push_to}` : `nothing to send to ${c.push_to}`;
+      menu.querySelector("#fgitpull small").textContent = `merge what ${c.upstream} has new${c.behind ? ` (${c.behind} commit${c.behind > 1 ? "s" : ""} at the last fetch)` : ""}`;
+    } catch {}
+  };
+  return el("span", { class: "fsplit" }, main, fbtn(mui("ArrowDropDown"), () => { const was = menu.hidden; document.querySelectorAll("#fbar .fmenu").forEach((m) => { m.hidden = true; }); menu.hidden = !was; if (!menu.hidden) { placeFmenu(menu); told(); } },
+    { class: "fmore", id: `${attrs.id || "fzip"}more`, "aria-haspopup": "menu", title: hist ? "Download with or without its past data · Push / Pull" : "Push / Pull its Git repository", "aria-label": "More: download, Push, Pull" }), menu);
 }
 const copyPath = (path, attrs = {}) => copyBtn(() => absPath(path), `Copy the path: ${absPath(path)}`, { class: "ficon", ...attrs });
+function mkdirTarget() {
+  if (FOCUS) {
+    const r = shown().find((x) => x.dataset.path === FOCUS);
+    if (r) return r.classList.contains("dir") ? FOCUS : parent(FOCUS);
+  }
+  return CUR ? (CUR.kind === "file" ? parent(CUR.path) : CUR.path) : "";
+}
+function mkdirDialog(dir = mkdirTarget()) {
+  const d = $("#mkdirdlg"), inp = $("#mkdirinp"), err = $("#mkdirerr"), ok = $("#mkdirok");
+  $("#mkdirwhere").textContent = `Inside ${INFO.workspace}/${dir ? `${dir}/` : ""}`;
+  inp.value = ""; err.hidden = true; ok.disabled = false;
+  $("#mkdircancel").onclick = () => d.close();
+  $("#mkdirform").onsubmit = async (e) => {
+    e.preventDefault();
+    const name = inp.value.trim();
+    if (!name) return inp.focus();
+    ok.disabled = true; err.hidden = true;
+    try {
+      const r = await api("api/mkdir", { path: dir, name });
+      d.close();
+      KIDS.clear(); await kids(""); await loadOpen();
+      await reveal(r.path, true);
+      await openDir(r.path);
+    } catch (x) {
+      err.replaceChildren(...lead(`❌ ${x.message}`));
+      err.hidden = false; ok.disabled = false; inp.focus(); inp.select();
+    }
+  };
+  d.showModal(); inp.focus();
+}
 async function openDir(path) {
+  if (!(await leaveApp("dir", path))) return false;
   const d = await api(`api/files?path=${encodeURIComponent(path)}`);
-  KIDS.set(path, d); FRAME = null; setCur({ kind: "dir", path });
+  KIDS.set(path, d); dropFrame(); setCur({ kind: "dir", path });
   const nd = d.items.filter((r) => r.dir).length, nm = d.items.filter((r) => !r.dir && mediaOf(r.name)).length;
   const grid = nm > 0 && (LS.aetherGrid ? LS.aetherGrid === "1" : nm * 2 >= d.items.length - nd);   // the person's pick, else thumbnails when half the files or more are media
-  bar(path, ...(d.app ? [fbtn(`▶ Open ${d.app.label}`, () => openApp(path, d.app))] : []),
-    path ? fbtn("📎", () => quoteFolder(path, d.app), { class: "ficon", id: "fquotedir", title: `Quote this ${d.app ? "app" : "folder"} in ③`, "aria-label": `Quote this ${d.app ? "app" : "folder"} in ③` }) : null,
+  bar(path, ...(d.app ? [fbtn(mui("PlayArrow"), () => openApp(path, d.app), { class: "ficon", title: `Open ${d.app.label}`, "aria-label": `Open ${d.app.label}` })] : []),
+    fbtn(mui("CreateNewFolder"), () => mkdirDialog(path), { class: "ficon", id: "fmkdirbar", title: "New folder in this folder", "aria-label": "New folder in this folder" }),
+    path ? fbtn(mui("AttachFile"), () => quoteFolder(path, d.app), { class: "ficon", id: "fquotedir", title: `Quote this ${d.app ? "app" : "folder"} in ③`, "aria-label": `Quote this ${d.app ? "app" : "folder"} in ③` }) : null,
     copyPath(path, { id: "fcopypath" }), path ? zipBtn(path, d.app, { id: "fzipdir" }) : null,
-    nm ? fbtn(grid ? "☰ List" : "▦ Thumbnails", () => { LS.aetherGrid = grid ? "0" : "1"; openDir(path); }, { id: "fgridbtn", title: grid ? "Show the files as a list" : "Show images and videos as thumbnails (remembered)" }) : null,
+    nm ? fbtn(mui(grid ? "ViewList" : "GridView"), () => { LS.aetherGrid = grid ? "0" : "1"; openDir(path); }, { class: "ficon", id: "fgridbtn", title: grid ? "Show the files as a list" : "Show images and videos as thumbnails (remembered)", "aria-label": grid ? "Show as list" : "Show as thumbnails" }) : null,
     el("span", { class: "fcount" }, `${nd} folders · ${d.items.length - nd} files`));
-  const go = (r) => async () => { await openRow(r); reveal(r.path).catch(() => {}); };   // a folder opens its contents (an app folder: the app), a file its preview
+  const go = (r) => async () => {   // a folder opens its contents (an app folder: the app), a file its preview; ← comes back to this folder
+    const from = here();
+    NAV.going = true;
+    try { await openRow(r); } finally { NAV.going = false; }
+    NAV.back.push(from); NAV.fwd = []; navDraw(); reveal(r.path).catch(() => {});
+  };
   const lead = (r) => (r.dir ? el("span", { class: "fdi" }, r.app ? "🧩" : "📁") : icon(r.name));
   const row = (r) => el("li", {}, fbtn([lead(r), el("span", { class: "nm" }, r.name), el("span", { class: "fsz" }, r.dir ? "" : kb(r.size))], go(r)));
   if (!d.items.length) return $("#fbody").replaceChildren(el("p", { class: "fhint fempty" }, "Empty folder."));
@@ -1290,7 +1952,7 @@ async function openDir(path) {
   const ul = el("ul", { class: "fgrid" }), more = el("p", { class: "fmore" });
   let shown = 0;
   const page = () => {
-    ul.append(...d.items.slice(shown, shown + GRID_PAGE).map((r) => el("li", {}, fbtn([thumb(r) || el("span", { class: "fth" }, lead(r)), el("span", { class: "nm", title: r.name }, r.name), el("span", { class: "fsz" }, r.dir ? "" : kb(r.size))], go(r), { title: r.name }))));
+    ul.append(...d.items.slice(shown, shown + GRID_PAGE).map((r) => el("li", {}, fbtn([thumb(r) || el("span", { class: "fth" }, lead(r)), nmEl(r.name, { title: r.name }), el("span", { class: "fsz" }, r.dir ? "" : kb(r.size))], go(r), { title: r.name }))));
     shown = Math.min(d.items.length, shown + GRID_PAGE);
     more.replaceChildren(...(shown < d.items.length ? [fbtn(`Show ${Math.min(GRID_PAGE, d.items.length - shown)} more (${shown} / ${d.items.length})`, page)] : []));
   };
@@ -1317,38 +1979,162 @@ function snapFrame() {   // a page that fills its viewport (height: 100vh) in a 
   const f = $("#fbody > iframe.fsite"), r = $("#fbody").getBoundingClientRect();   // (the scrollbar comes, the page shrinks, it goes): whole pixels only
   if (f && r.width) Object.assign(f.style, { flex: "none", width: `${Math.floor(r.width)}px`, height: `${Math.floor(r.height)}px` });
 }
+function dropFrame() {
+  if (FRAME?._abort) FRAME._abort.abort();
+  for (const ws of FRAME_WS.values()) try { ws.close(); } catch {}
+  FRAME_WS.clear();
+  FRAME = null;
+}
 function frame(src, title, onload, ext = null) {   // ext: the preview extension (it may read its own folder)
+  dropFrame();
   const f = el("iframe", { class: "fsite", src, sandbox: "allow-scripts allow-modals", allow: "fullscreen", title });
   f._ext = ext;
   f.addEventListener("load", () => { post("theme", { dark: false }); onload(); post("dest", { task: DEST }); });
   FRAME = f; $("#fbody").replaceChildren(f); snapFrame();
 }
-async function bytes(path) {   // a "binary": true preview gets the file as an ArrayBuffer (pptx, images…), read through the same guarded tree
-  const r = await fetch(`files/${path.split("/").map(encodeURIComponent).join("/")}`);
+async function bytes(path, signal, onProgress) {   // a "binary": true preview gets the file as an ArrayBuffer (pptx, images…), read through the same guarded tree
+  // In Range pieces of CHUNK: Cloud Run answers 500 to one response over 32 MiB, so a 92 MB mp4 through the relay never opened (2026-11-04)
+  const url = fileUrl(path);
+  const wait = (ms) => new Promise((ok, no) => {
+    const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); ok(); }, ms);
+    const onAbort = () => { clearTimeout(t); no(new DOMException("Aborted", "AbortError")); };
+    if (signal) {
+      if (signal.aborted) return onAbort();
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  const get = async (a, b) => {
+    const delays = [1000, 2000, 4000, 8000];
+    for (let i = 0; ; i++) {
+      let r;
+      try {
+        r = await fetch(url, { headers: { Range: `bytes=${a}-${b}` }, signal });
+      } catch (err) {
+        if (signal?.aborted || i >= delays.length) throw err;
+        await wait(delays[i]);
+        continue;
+      }
+      if (r.status === 200 || r.status === 206 || r.status === 416) return r;
+      if ([408, 429, 500, 502, 503, 504].includes(r.status) && i < delays.length) {
+        await wait(delays[i]);
+        continue;
+      }
+      return r;
+    }
+  };
+  let r = await get(0, CHUNK - 1);
+  if (r.status === 416) return new ArrayBuffer(0);   // an empty file has no byte 0
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
-  if (+r.headers.get("Content-Length") > MAX_BINARY) throw new Error(`file is larger than ${MAX_BINARY / 1e6} MB`);
-  return r.arrayBuffer();
+  const max = AV.test(path) ? MAX_MEDIA : MAX_BINARY, total = r.status === 206 ? +(r.headers.get("Content-Range") || "").split("/")[1] : +r.headers.get("Content-Length");
+  if (total > max) throw new Error(`file is larger than ${max / 1e6} MB`);
+  if (r.status !== 206) return r.arrayBuffer();   // the Range was not honoured: the whole file came
+  const out = new Uint8Array(total);
+  for (let at = 0; ;) {
+    const b = new Uint8Array(await r.arrayBuffer());
+    out.set(b, at); at += b.length;
+    onProgress?.(at, total);
+    if (at >= total || !b.length) break;
+    r = await get(at, Math.min(at + CHUNK, total) - 1);
+    if (r.status !== 206) throw new Error(r.statusText || String(r.status));
+  }
+  return out.buffer;
 }
-const MAX_BINARY = 50e6;
+async function headSize(path, signal) {   // file size for streaming media without downloading the file
+  const url = fileUrl(path);
+  const r = await fetch(url, { method: "HEAD", credentials: "include", signal });
+  if (r.ok) { const n = +r.headers.get("Content-Length"); if (Number.isFinite(n)) return n; }
+  const g = await fetch(url, { headers: { Range: "bytes=0-0" }, credentials: "include", signal });
+  if (g.status === 416) return 0;
+  if (!g.ok) throw new Error((await g.json().catch(() => ({}))).error || g.statusText);
+  const cr = g.headers.get("Content-Range");
+  if (cr) { const n = +cr.split("/")[1]; if (Number.isFinite(n)) return n; }
+  const cl = +g.headers.get("Content-Length");
+  return Number.isFinite(cl) ? cl : 0;
+}
+const MAX_BINARY = 1e9, MAX_MEDIA = 1e9,   // 50 MB / 500 MB → 1 GB both, as on the Mac (2026-11-12; 2026-11-15 a 117 MB deck would not open)
+      CHUNK = 16 << 20, AV = /\.(mp4|m4v|webm|mov|ogv|mp3|wav|ogg|oga|opus|m4a|aac|flac|weba)$/i;
 const xstate = (id) => { try { return JSON.parse(LS[`aetherX.${id}`] || "null"); } catch { return null; } };
-function previewOf(name) {   // several extensions may claim one file type: the person's pick (config open_with) wins, else the first found
-  const ext = `.${extOf(name)}`, claims = (m) => INFO.previews.filter((x) => x.match.includes(m));
+function previewOf(name) {   // the longest ending a preview claims wins (.plan.md before .md); several claim it: the person's pick (config open_with), else the first found
+  const low = name.toLowerCase(), claims = (m) => INFO.previews.filter((x) => x.match.includes(m)), ends = [];
+  for (let i = low.indexOf("."); i >= 0; i = low.indexOf(".", i + 1)) ends.push(low.slice(i));   // "a.plan.md" → ".plan.md", ".md"
+  const ext = ends.find((x) => claims(x).length) || `.${extOf(name)}`;
   const own = claims(ext), all = own.length ? own : claims("*");   // "*" only opens what no other preview takes
   return { ext, all, p: all.find((x) => x.id === (INFO.open_with || {})[ext]) || all[0] };
 }
 async function openFile(path, o = {}) {   // o.top: scroll position to restore (link history)
+  if (!(await leaveApp("file", path))) return false;
   const name = path.split("/").pop(), { ext, all, p } = previewOf(name);
   setCur({ kind: "file", path });
   const pick = all.length > 1 ? el("select", { class: "fwith", title: `Open ${ext} files with (remembered for every ${ext} file)`, "aria-label": `Open ${ext} with`,
     onchange: async (e) => { try { INFO.open_with = (await api("api/config", { open_with: { [ext]: e.target.value } })).open_with; } catch (err) { alert(err.message); } openFile(path); } },
   ...all.map((x) => el("option", { value: x.id, selected: x === p ? "" : null }, `${x.label} · ${x.id}`))) : null;
-  bar(path, pick, fbtn("📎", () => addQuotes([{ label: `📄 ${path}`, text: "", path }]), { class: "ficon", title: "Quote this file in ③", "aria-label": "Quote this file in ③" }), copyPath(path),
-    fbtn("🔄", () => reloadFile(path, p), { class: "ficon", title: p && p.render ? "Reload ―― the file again, and its pages drawn again" : "Reload", "aria-label": "Reload" }));
-  if (!p) { FRAME = null; return $("#fbody").replaceChildren(el("p", { class: "fhint fempty" }, `No preview extension for “${extOf(name) ? `.${extOf(name)}` : name}”. Quote it (`, mui("AttachFile", { class: "inl" }), ") to hand it to the agent.")); }
+  // the text is read once as the file opens, so the copy runs right in the click (Safari drops a copy that waits for the network) (2026-11-15)
+  const read = p && !p.binary ? api(`api/read?path=${encodeURIComponent(path)}`) : null;
+  let text = null, first = read; if (read) read.then((x) => { text = x.text; }, () => {});
+  const readNow = async () => { const r = first || api(`api/read?path=${encodeURIComponent(path)}`); first = null; return (text = (await r).text); };   // the page loading again reads the file again
+  const copyBody = read ? el("button", { type: "button", class: "copy ficon", title: "Copy the text of this file", "aria-label": "Copy the text of this file",
+    onclick: (e) => { e.stopPropagation(); const b = e.currentTarget; text != null ? copyText(text, b) : read.then((x) => copyText(x.text, b), () => {}); } }, mui("Article")) : null;
+  bar(path, pick, fbtn(mui("AttachFile"), () => addQuotes([{ label: `📄 ${path}`, text: "", path }]), { class: "ficon", title: "Quote this file in ③", "aria-label": "Quote this file in ③" }), copyPath(path), copyBody,
+    fbtn(mui("Refresh"), () => reloadFile(path, p), { class: "ficon", title: p && p.render ? "Reload ―― the file again, and its pages drawn again" : "Reload", "aria-label": "Reload" }));
+  const fext = $("#fbar .fext");
+  if (fext) fext.replaceChildren(el("div", { class: "facts-group", role: "group" }, fbtn(mui("Download"), () => downloadFile(path), { class: "ficon", title: `Download ${name}`, "aria-label": `Download ${name}` })));
+  if (!p) { dropFrame(); return $("#fbody").replaceChildren(el("p", { class: "fhint fempty" }, `No preview extension for “${extOf(name) ? `.${extOf(name)}` : name}”. Quote it (`, mui("AttachFile", { class: "inl" }), ") to hand it to the agent.")); }
+  const asks = p.asks || [], grant = asks.length ? grantOf(p, path) : "";
+  if (asks.length && !grant) return askGrant(p, path, o);
+  if (asks.length) {
+    const g = $("#fbar .facts .facts-group"), b = grantBadge(p, path, grant);
+    if (g) g.append(b); else $("#fbar .facts").insertBefore(b, $("#fbar .fext"));
+  }
   frame(`x/${p.id}/${p.entry}`, name, async () => {
-    try { post("open", { path, name, ...(o.top ? { top: o.top } : {}), state: xstate(p.id), ...(p.binary ? { data: await bytes(path) } : { text: (await api(`api/read?path=${encodeURIComponent(path)}`)).text }) }); }
-    catch (err) { post("open", { path, name, error: err.message }); }
+    const f = FRAME, ac = (f._abort = new AbortController()), head = { path, name, ...(o.top ? { top: o.top } : {}), state: xstate(p.id) };
+    try {
+      if (p.stream && AV.test(path)) {
+        const size = await headSize(path, ac.signal);
+        if (FRAME === f) post("open", { ...head, url: new URL(fileUrl(path), location.href).href, size, relay: viaRelay() });
+      } else if (p.binary && p.render) {   // pages drawn ahead (manifest "render"): "open" first without the bytes (pending), so the page shows the drawn
+        post("open", { ...head, pending: true });   // pages at once; the bytes follow as "data" (a 117 MB deck of videos took tens of seconds, 2026-11-15)
+        const data = await bytes(path, ac.signal);
+        if (FRAME === f) post("data", { path, data });
+      } else post("open", { ...head, ...(p.binary ? { data: await bytes(path, ac.signal) } : { text: await readNow() }) });
+    }
+    catch (err) { if (err?.name !== "AbortError" && FRAME === f) post("open", { path, name, error: err.message }); }
   }, p);
+  FRAME._grant = grant && grant !== "view";   // what the person allowed it: near, ports and run work only then (spec/preview.md §1.1)
+}
+// A preview that asks for what an app may do (aether.json near, ports, run) opens only after the person allows it: always (this preview,
+// every file) or for this file (both kept by the core in config.json, per machine), this time (until the page reloads) or view only
+// (2026-11-15: ask the first time it opens ―― always, always for this file, just this time)
+const GRANT_NOW = new Map();   // `${id}\n${path}` → "now" | "view": answers that are not kept
+const absOf = (path) => `${INFO.workspace_real || INFO.workspace_path}/${path}`;
+function grantOf(p, path) {   // "all" | "file" | "now" | "view" | ""
+  const g = (INFO.grants || {})[p.id] || {};
+  return g.all === true ? "all" : (g.files || []).includes(absOf(path)) ? "file" : GRANT_NOW.get(`${p.id}\n${path}`) || "";
+}
+const ASK_WORDS = (p) => [
+  p.near && ["FolderOpen", "read the files beside it (this folder and below)"],
+  p.ports?.length && ["Lan", `talk to a server on this machine (${p.ports.map((x) => `:${x}`).join(" ")})`],
+  p.run && ["PlayArrow", `start a task when you click${p.rules ? ", with its rules" : ""}`]].filter(Boolean);
+function askGrant(p, path, o) {
+  dropFrame();
+  const keep = async (file) => {
+    try { INFO.grants = (await api("api/config", { grant: { id: p.id, ...(file ? { file: path } : {}), on: true } })).grants; openFile(path, o); }
+    catch (err) { alert(err.message); }
+  };
+  const now = (v) => { GRANT_NOW.set(`${p.id}\n${path}`, v); openFile(path, o); };
+  $("#fbody").replaceChildren(el("div", { class: "fhint fempty fwarn fask", role: "group", "aria-label": `Allow ${p.label}?` },
+    el("p", {}, mui("Extension", { class: "inl" }), ` The preview “${p.label}” (${p.id}) asks to do more than show this file:`),
+    el("ul", {}, ...ASK_WORDS(p).map(([i, t]) => el("li", {}, mui(i, { class: "inl" }), ` ${t}`))),
+    el("div", { class: "faskrow" },
+      fbtn("Always allow this preview", () => keep(false), { class: "primary", title: `Every file ${p.label} opens, on this machine` }),
+      fbtn("Always allow for this file", () => keep(true), { title: `Only ${path} (asked again if it moves)` }),
+      fbtn("Allow this time", () => now("now"), { title: "Until this page reloads" }),
+      fbtn("View only", () => now("view"), { title: "Open it without what it asks" })),
+    el("p", { class: "wshint" }, "Kept on this machine. ", mui("Settings", { class: "inl" }), " (the workspace dialog) lists what you allowed and takes it back.")));
+}
+function grantBadge(p, path, grant) {   // in the bar: what it may do now; a click asks again
+  const words = { all: `${p.label} is allowed for every file`, file: `${p.label} is allowed for this file`, now: `${p.label} is allowed until this page reloads`, view: `${p.label} opened view only` }[grant];
+  return fbtn(mui(grant === "view" ? "GppMaybe" : "VerifiedUser"), () => { GRANT_NOW.delete(`${p.id}\n${path}`); if (grant === "now" || grant === "view") openFile(path); else wsDialog(false); },
+    { class: "ficon", title: `${words}. ${grant === "now" || grant === "view" ? "Click to choose again" : "Click to take it back (⚙)"}`, "aria-label": words });
 }
 // 🔄 reads the file again where it was scrolled to (keeping ← →). A preview that draws pages (manifest "render", spec/preview.md §3.2) gets them drawn again
 // too: one button for both (2026-10-24 "merge Reload and the preview refresh"). The page shows the pages it has until the new ones come
@@ -1358,22 +2144,107 @@ async function reloadFile(path, p) {
   NAV.going = true;   // the ← → history stays: the same file, read again
   try { await openFile(path, { top }); } finally { NAV.going = false; }
 }
+const STARTED_APPS = new Set();   // apps seen up: leaving one with "stop" asks, whoever started it ―― a bundle's own start, or this core before a
+// restart (it forgets what it ran) (2026-11-22 "the keep / stop dialog did not show when switching apps": the app was up but not owned)
+function appAsk(app) {   // → "stop" · "keep" · anything else: cancel
+  const d = $("#appdlg");
+  $("#appwhat").textContent = `“${app.label}” is running. Close it before you leave, or keep it running?`;
+  return new Promise((done) => {
+    d.onclose = () => done(d.returnValue);
+    d.returnValue = ""; d.showModal(); $("#appkeep").focus();
+  });
+}
+async function leaveApp(nextKind, nextPath) {
+  if (!CUR || CUR.kind !== "app" || !CUR.app?.stop || !STARTED_APPS.has(CUR.path)) return true;
+  if (nextKind === "app" && nextPath === CUR.path) return true;
+  const how = await appAsk(CUR.app);
+  if (how === "keep") return true;
+  if (how !== "stop") return false;
+  const p = CUR.path;
+  try {
+    const r = await api("api/app/stop", { path: p });
+    if (r.state === "untrusted" || r.error) { alert(r.error || "Could not stop the app"); return false; }
+    STARTED_APPS.delete(p);
+    return true;
+  } catch (e) {
+    alert(e.message);
+    return false;
+  }
+}
 const openRow = (r) => (r.app ? Promise.resolve(openApp(r.path, r.app)) : r.dir ? openDir(r.path) : openFile(r.path));   // clicking a folder that is an app runs it
-function openApp(path, app) {
-  setCur({ kind: "app", path, app });
-  bar(path, el("span", { class: "fhint" }, `🧩 ${app.label}`), fbtn("📁 Contents", () => openDir(path), { title: "Show the files of this folder" }),
-    fbtn("📎", () => quoteFolder(path, app), { class: "ficon", title: "Quote this app in ③", "aria-label": "Quote this app in ③" }), zipBtn(path, app, { id: "fzipapp" }),
-    app.url ? fbtn("🔄", () => openApp(path, app), { class: "ficon", title: "Reload", "aria-label": "Reload" }) : null);
+async function openApp(path, app, hash = LINKHASH) {
+  if (!(await leaveApp("app", path))) return false;
+  setCur({ kind: "app", path, app, ...(hash ? { hash } : {}) });
+  const targetUrl = app.url ? reachUrl(app.url) : fileUrl(`${path}/${app.entry}`);
+  const openExternal = () => window.open(targetUrl, "_blank", "noopener");
+  // One group, in this order: 📁 (📊 log) 📎 ↗ 🔄 ⬇▾
+  const grp = el("div", { class: "facts-group facts-app", role: "group", "aria-label": "This app" },
+    fbtn(mui("FolderOpen"), () => openDir(path), { class: "ficon", id: "fdirapp", title: "Show the files of this folder", "aria-label": "Show the files of this folder" }),
+    fbtn(mui("AttachFile"), () => quoteFolder(path, app), { class: "ficon", id: "fquoteapp", title: "Quote this app in ③", "aria-label": "Quote this app in ③" }),
+    fbtn(mui("OpenInNew"), openExternal, { class: "ficon", id: "fextapp", title: "Open in new tab", "aria-label": "Open in new tab" }),
+    fbtn(mui("Refresh"), () => openApp(path, app, hash), { class: "ficon", id: "freloadapp", title: "Reload", "aria-label": "Reload" }),
+    zipBtn(path, app, { id: "fzipapp" }));
+  bar(path, el("span", { class: "fhint" }, `🧩 ${app.label}`), grp);
+  appLog(path, grp, app);
+  if (app.start && !(await started(path, app))) return;
+  if (app.external) openExternal();
   if (app.url) return openServed(app);
-  frame(fileUrl(`${path}/${app.entry}`), app.label, () => post("open", { path, name: app.label, folder: true }));
+  frame(fileUrl(`${path}/${app.entry}`), app.label, () => post("open", { path, name: app.label, folder: true, ...(hash ? { hash } : {}) }));
+}
+// 📊 Log: an app whose aether.json names its log ("log": a file inside the folder) gets a button beside 📁 that opens it, once the file
+// is there (2026-11-22). Looked up after the bar is drawn
+async function appLog(path, grp, app) {
+  if (!app?.log) return;
+  const p = `${path}/${app.log}`, at = p.lastIndexOf("/");
+  const d = await api(`api/files?path=${encodeURIComponent(p.slice(0, at))}`).catch(() => null);
+  if (!d?.items?.some((r) => !r.dir && r.name === p.slice(at + 1)) || CUR?.path !== path || !grp.isConnected || grp.querySelector("#flogapp")) return;
+  const go = async () => { const from = here(); await openFile(p); NAV.back.push(from); NAV.fwd = []; navDraw(); reveal(p).catch(() => {}); };
+  grp.firstElementChild.after(fbtn(mui("BarChart"), go, { class: "ficon", id: "flogapp", title: `Open the log of this app (${app.log})`, "aria-label": "Open the log of this app" }));   // the icon alone
+}
+// 🧩 An app with aether.json "start" starts on first use (2026-11-22 "apps start when first used"): its server not answering, the core runs
+// its start command once and the page waits until every port answers. true: up, go on and open it.
+async function started(path, app) {
+  const body = $("#fbody"), q = `api/app?path=${encodeURIComponent(path)}`, still = () => CUR?.app === app;
+  const fail = (e) => ({ state: "failed", error: e.message });
+  let s = await api(q).catch(fail);
+  if (!still()) return false;
+  if (s.state === "up") { STARTED_APPS.add(path); return true; }
+  dropFrame();
+  const showStarting = (st) => body.replaceChildren(el("div", { class: "fhint fempty fstart" },
+    el("p", {
+      title: st.ports?.length ? `Running its start command (waiting for ${st.ports.map((p) => `:${p}`).join(" ")} to answer)` : "Running its start command",
+    }, el("span", { class: "spin" }), ` Starting ${app.label}…`),
+    st.log ? el("pre", { class: "fstartlog" }, st.log) : null));
+  showStarting(s);
+  s = await api("api/app/start", { path }).catch(fail);
+  const startAt = Date.now();
+  while (still() && s.state === "starting") {
+    const limit = s.running ? 300_000 : 65_000;   // first-time install may take >1 min while start runs
+    if (Date.now() - startAt >= limit) break;
+    showStarting(s);
+    await new Promise((r) => setTimeout(r, 700));
+    s = await api(q).catch(fail);
+  }
+  if (!still()) return false;
+  if (s.state === "up") { STARTED_APPS.add(path); return true; }
+  STARTED_APPS.delete(path);
+  const why = s.state === "starting" ? "it is still starting after waiting" : s.error || s.state;
+  body.replaceChildren(el("div", { class: "fhint fempty fwarn fstart" },
+    el("p", {}, mui("Error", { class: "inl" }), ` ${app.label} did not start: ${why}`),
+    s.log ? el("pre", { class: "fstartlog" }, s.log) : null,
+    el("p", {}, fbtn([mui("Refresh", { class: "inl" }), " Try again"], () => openApp(path, app), { class: "primary" }))));
+  return false;
 }
 function appUrl(u) {   // a server on this machine, as this page reaches it: through a relay (…/proxy/<port>/) the same relay's /proxy/<its port>/
   const x = new URL(u), relay = location.pathname.match(/^(.*\/proxy\/)\d+\//);
   return relay ? `${location.origin}${relay[1]}${x.port || (x.protocol === "https:" ? 443 : 80)}${x.pathname}${x.search}${x.hash}` : x.href;
 }
+// A tab of its own for a server on this machine (an app's "open in a new tab", a link in a reply): from the domain this page is open on
+// (2026-11-29 "on a phone, open a new tab from the domain open now") ―― on a phone 127.0.0.1 is the phone itself
+function reachUrl(u) { return LOOPBACK.test(u) ? appUrl(u) : u; }   // a declaration: md() may draw before this line runs
 async function openServed(app) {   // an app whose page a program on this machine serves (aether.json "url"): its own origin, so it runs as it would in a tab
   const src = appUrl(app.url), same = new URL(src).origin === location.origin, body = $("#fbody");
-  FRAME = null; body.replaceChildren(el("p", { class: "fhint fempty" }, `Connecting to ${src} …`));
+  dropFrame(); body.replaceChildren(el("p", { class: "fhint fempty" }, `Connecting to ${src} …`));
   const up = await fetch(src, { mode: "no-cors", cache: "no-store" }).then(() => true, () => false);
   if (CUR?.app !== app) return;   // another file was opened meanwhile
   if (!up) return body.replaceChildren(el("p", { class: "fhint fempty" }, `🔌 ${src} does not answer. Start the program that serves “${app.label}”, then press `, mui("Refresh", { class: "inl" }), "."));
@@ -1383,20 +2254,26 @@ async function openServed(app) {   // an app whose page a program on this machin
     el("p", {}, `⚠ Through this relay, “${app.label}” runs on the same origin as AetherRSI: its page could use AetherRSI's API (send messages, change the workspace).`),
     el("p", {}, fbtn("▶ Open it", show, { class: "primary" }), " ", el("a", { href: src, target: "_blank", rel: "noopener" }, "↗ or open it in its own tab"))));
 }
-function post(type, data = {}) { if (FRAME && FRAME.contentWindow) FRAME.contentWindow.postMessage({ aether: INFO && INFO.protocol, type, ...data }, "*"); }
+function post(type, data = {}) {
+  if (!FRAME || !FRAME.contentWindow) return;
+  const xfer = [];
+  if (data.data instanceof ArrayBuffer) xfer.push(data.data);
+  else if (Array.isArray(data.data)) for (const x of data.data) if (x instanceof ArrayBuffer) xfer.push(x);
+  FRAME.contentWindow.postMessage({ aether: INFO && INFO.protocol, type, ...data }, "*", xfer);
+}
 let filesUp = false;
 async function filesStart() {   // first time the tab opens: the tree, then what was open before
   if (filesUp) { if (treeStale) { treeStale = false; refreshTree().catch(() => {}); } return; }
   filesUp = true;
   $("#froot").textContent = INFO.workspace; $("#froot").title = INFO.workspace_path;
-  await favLoad().catch(() => {});
+  await favLoad().catch(() => {}); histLoad();
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") favSync().catch(() => {}); });
   await kids("").catch(() => {}); await loadOpen(); drawTree();
   const c = CUR;
-  if (c) (c.kind === "dir" ? openDir(c.path) : c.kind === "app" ? Promise.resolve(openApp(c.path, c.app)) : openFile(c.path)).then(() => view(false)).catch(empty);
+  if (c) (c.kind === "deep" ? linkOpen(c.path, c.hash, false) : c.kind === "dir" ? openDir(c.path) : c.kind === "app" ? Promise.resolve(openApp(c.path, c.app, c.hash || "")) : openFile(c.path)).then(() => view(false)).catch(empty);
   else empty();
 }
-function empty() { $("#fbar").replaceChildren(); $(".fmain").classList.remove("frame"); $("#fbody").replaceChildren(el("p", { class: "fhint fempty" }, "Pick a file in the explorer on the left to see it here.")); }
+function empty() { dropFrame(); $("#fbar").replaceChildren(); $(".fmain").classList.remove("frame"); $("#fbody").replaceChildren(el("p", { class: "fhint fempty" }, "Pick a file in the explorer on the left to see it here.")); }
 function filesEvents() {
   $("#frows").addEventListener("click", (e) => {
     const r = e.target.closest(".frow"); if (!r) return;
@@ -1431,6 +2308,21 @@ function filesEvents() {
     if (e.target.closest(".fstar")) return favToggle({ path: r.dataset.path });
     favOpen(r.dataset.path);
   });
+  $("#fhist").addEventListener("click", (e) => {
+    const r = e.target.closest(".frow"); if (!r) return;
+    if (e.target.closest(".fstar")) return favToggle({ path: r.dataset.path, dir: r.dataset.dir === "1" });
+    favOpen(r.dataset.path);
+  });
+  document.querySelectorAll("#ftree .fsec-t").forEach((b) => b.addEventListener("click", () => secToggle(b.closest(".fsec").dataset.sec)));
+  $("#fhclear").append(mui("ClearAll"));
+  $("#fhclear").addEventListener("click", () => { histPut([]); drawHist(); });
+  secDraw();
+  $("#fmkdir").replaceChildren(mui("CreateNewFolder"));
+  $("#fws").replaceChildren(mui("Settings"));
+  drawUpdates(UPDATES);   // a count that came before the icon
+  $("#frefresh").replaceChildren(mui("Refresh"));
+  $("#fcollapse").replaceChildren(mui("UnfoldLess"));
+  $("#fmkdir").addEventListener("click", () => mkdirDialog());
   $("#fcollapse").addEventListener("click", () => { OPEN.clear(); saveOpen(); drawTree(); });
   $("#frefresh").addEventListener("click", () => refreshTree());
   $(".fsash").addEventListener("pointerdown", (e) => {   // drag to resize the tree
@@ -1465,26 +2357,260 @@ async function dropped(items) {   // [{path: folder under the target, file}] fro
   for (const it of items) await (it.entry ? walk(it.entry, "") : (out.push({ path: "", file: it.file }), null));
   return out;
 }
-async function upload(dir, items) {
-  const head = $("#froot"), name = head.textContent, list = await dropped(items);
-  let first = null, failed = [];
-  for (const [i, { path, file }] of list.entries()) {
-    head.replaceChildren(...lead(`⇪ ${i + 1} / ${list.length} ${short(file.name, 24)}`));
-    const folder = [dir, path].filter(Boolean).join("/");
-    try {
-      const r = await fetch(`api/upload?path=${encodeURIComponent(folder)}&name=${encodeURIComponent(file.name)}`, { method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Aether": "1" }, body: file });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || r.statusText);
-      first ||= path ? `${dir ? `${dir}/` : ""}${path.split("/")[0]}` : j.path;
-      if (j.unzip_error) failed.push(`${file.name}: added, but not unpacked (${j.unzip_error})`);
-    } catch (err) { failed.push(`${file.name}: ${err.message}`); }
+// The upload panel at the foot of the explorer: each dropped file as a row ―― waiting, sending (a bar and %), added, failed or
+// stopped ―― with ✕ to stop one. Drops made while one is running join the same list. It goes away by itself when all went in;
+// with a failure it stays until closed.
+const UPS = [];   // {file, folder, big, state: wait|send|done|fail|stop, sent, why, xhr, row}
+const mb = (n) => (n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`);
+let upHide = null;
+function upPanel() {
+  let box = $("#fup");
+  if (!box) {
+    box = el("div", { id: "fup", role: "region", "aria-label": "Uploads" },
+      el("div", { class: "fup-h" }, el("span", { class: "fup-t" }),
+        el("button", { type: "button", class: "fup-x", title: "Close (running uploads go on)", "aria-label": "Close the upload list", onclick: () => upClear(true) }, mui("Close"))),
+      el("div", { class: "fup-b" }));
+    $("#ftree").append(box);
   }
-  head.textContent = name;
+  return box;
+}
+function upDraw(u) {   // one row, made once, then its parts set
+  const dl = u.kind === "dl";
+  if (!u.row) {
+    u.row = el("div", { class: "fup-r" },
+      el("span", { class: "fup-ic" }), el("bdi", { class: "fup-n", title: `${u.folder ? `${u.folder}/` : ""}${u.file.name}` }, u.file.name),
+      el("span", { class: "fup-s" }),
+      el("button", { type: "button", class: "fup-stop", title: dl ? "Stop this download" : "Stop this upload", "aria-label": `${dl ? "Stop downloading" : "Stop uploading"} ${u.file.name}`, onclick: () => upStop(u) }, mui("Close")),
+      el("div", { class: "fup-bar" }, el("i")));
+    upPanel().querySelector(".fup-b").append(u.row);
+  }
+  const ICON = dl
+    ? { wait: ["HourglassEmpty", "Waiting"], send: ["Download", "Downloading"], done: ["CheckCircle", "Saved"], fail: ["Error", "Failed"], stop: ["Cancel", "Stopped"] }
+    : { wait: ["HourglassEmpty", "Waiting"], send: ["Upload", "Sending"], done: ["CheckCircle", "Added"], fail: ["Error", "Not added"], stop: ["Cancel", "Stopped"] };
+  const [ic, word] = ICON[u.state], pct = u.file.size ? Math.min(100, Math.floor((u.sent * 100) / u.file.size)) : 100;
+  u.row.className = `fup-r ${u.state}`;
+  u.row.querySelector(".fup-ic").replaceChildren(mui(ic, { title: u.why ? `${word}: ${u.why}` : word }));
+  u.row.querySelector(".fup-s").textContent = u.state === "send" ? (u.note ? `${pct}% · ${u.note}` : `${pct}%`) : u.state === "fail" ? u.why : u.state === "stop" ? word : mb(u.file.size);
+  u.row.querySelector(".fup-s").title = u.state === "send" ? `${mb(u.sent)}${u.file.size ? ` / ${mb(u.file.size)}` : ""}${u.note ? ` (${u.note})` : ""}` : u.why || "";
+  u.row.querySelector(".fup-bar i").style.width = `${u.state === "done" ? 100 : pct}%`;
+  u.row.querySelector(".fup-stop").hidden = !(u.state === "wait" || u.state === "send");
+  const all = UPS.length, done = UPS.filter((x) => x.state === "done").length, left = UPS.filter((x) => x.state === "wait" || x.state === "send").length;
+  const hasUp = UPS.some((x) => x.kind !== "dl"), hasDl = UPS.some((x) => x.kind === "dl");
+  const activeWord = hasUp && hasDl ? "Transfers" : hasDl ? "Downloading" : "Uploading";
+  const activeIcon = hasDl && !hasUp ? "Download" : "Upload";
+  const doneWord = hasUp && hasDl ? "Done" : hasDl ? "Saved" : "Added";
+  upPanel().querySelector(".fup-t").replaceChildren(mui(left ? activeIcon : "CheckCircle"), left ? ` ${activeWord} · ${left} of ${all} left` : ` ${doneWord} ${done} of ${all}`);
+}
+function upClear(force) {   // the panel away: finished rows go, running ones stay (and bring the panel back as they move)
+  clearTimeout(upHide);
+  for (let i = UPS.length - 1; i >= 0; i--) if (force || UPS[i].state === "done") if (!["wait", "send"].includes(UPS[i].state)) { UPS[i].row?.remove(); UPS.splice(i, 1); }
+  if (!UPS.length) $("#fup")?.remove();
+}
+function upStop(u) {
+  if (u.state === "wait") { u.state = "stop"; upDraw(u); }
+  else if (u.state === "send") { u.stopped = true; u._cancelWait?.(); u.xhr?.abort(); u.abort?.abort(); }
+}
+function triggerDownload(href, name) {
+  const a = el("a", { href, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+const viaRelay = () => /\/proxy\/\d+\//.test(location.pathname) || !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+const DL_PIECE = 8 * 1024 * 1024;
+async function downloadFile(path, opts = {}) {
+  const name = path.split("/").pop() || "download";
+  if (!opts.chunked && !viaRelay() && !window.__AETHER_CHUNKED_DL__) return triggerDownload(fileUrl(path), name);
+  const existing = UPS.find((x) => x.kind === "dl" && x.path === path && (x.state === "wait" || x.state === "send"));
+  if (existing) { upPanel(); existing.row?.scrollIntoView({ block: "nearest" }); return; }
+  clearTimeout(upHide);
+  const ac = new AbortController();
+  const u = { kind: "dl", path, folder: parent(path), file: { name, size: 0 }, state: "send", sent: 0, why: "", note: "", abort: ac };
+  UPS.push(u); upDraw(u);
+  const url = fileUrl(path);
+  const sleep = (ms) => new Promise((ok, no) => {
+    const t = setTimeout(() => { u._cancelWait = null; ok(); }, ms);
+    u._cancelWait = () => { clearTimeout(t); u._cancelWait = null; no(new Error("stopped")); };
+  });
+  const fetchPiece = async (a, b) => {
+    for (let i = 0; ; i++) {
+      if (u.stopped) throw new Error("stopped");
+      const reqAc = new AbortController();
+      const onStop = () => reqAc.abort();
+      ac.signal.addEventListener("abort", onStop, { once: true });
+      const timer = setTimeout(() => reqAc.abort("timeout"), 120_000);
+      try {
+        const r = await fetch(url, { headers: { Range: `bytes=${a}-${b}` }, credentials: "include", signal: reqAc.signal });
+        if (r.status === 200 || r.status === 206 || r.status === 416) {
+          const body = r.status === 416 ? new Blob([]) : await r.blob();
+          if (u.note) { u.note = ""; upDraw(u); }
+          return { status: r.status, headers: r.headers, blob: body };
+        }
+        const err = new Error((await r.json().catch(() => ({}))).error || r.statusText || `HTTP ${r.status}`);
+        err.retryable = [408, 429, 500, 502, 503, 504].includes(r.status);
+        throw err;
+      } catch (err) {
+        if (u.stopped) throw new Error("stopped");
+        const retryable = err?.retryable || err?.name === "AbortError" || err instanceof TypeError;
+        if (!retryable || i >= UP_RETRY_WAIT.length) {
+          u.note = "";
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+        u.note = `retrying (${i + 1}/${UP_RETRY_WAIT.length})`;
+        upDraw(u);
+        await sleep(UP_RETRY_WAIT[i]);
+      } finally {
+        clearTimeout(timer);
+        ac.signal.removeEventListener("abort", onStop);
+      }
+    }
+  };
+  try {
+    const first = await fetchPiece(0, DL_PIECE - 1);
+    let outBlob;
+    if (first.status === 416) {
+      outBlob = new Blob([], { type: "application/octet-stream" });
+    } else if (first.status !== 206) {
+      u.file.size = first.blob.size;
+      u.sent = first.blob.size;
+      outBlob = first.blob;
+    } else {
+      const total = +(first.headers.get("Content-Range") || "").split("/")[1] || first.blob.size;
+      const ctype = first.headers.get("Content-Type") || "application/octet-stream";
+      u.file.size = total;
+      u.sent = first.blob.size;
+      upDraw(u);
+      const parts = [first.blob];
+      for (let at = first.blob.size; at < total;) {
+        const piece = await fetchPiece(at, Math.min(at + DL_PIECE, total) - 1);
+        if (piece.status !== 206 || !piece.blob.size) throw new Error("unexpected range response");
+        parts.push(piece.blob);
+        at += piece.blob.size;
+        u.sent = at;
+        upDraw(u);
+      }
+      outBlob = new Blob(parts, { type: ctype });
+    }
+    const objUrl = URL.createObjectURL(outBlob);
+    triggerDownload(objUrl, name);
+    setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+    u.state = "done"; u.sent = u.file.size;
+  } catch (err) {
+    u.state = u.stopped ? "stop" : "fail";
+    u.why = u.stopped ? "" : err.message;
+  }
+  u.abort = null; upDraw(u);
+  if (UPS.every((x) => x.state === "done" || x.state === "stop")) upHide = setTimeout(() => upClear(true), 4000);
+}
+const UP_MAX = 1e9, UP_PIECE = 4 * 1024 * 1024;   // over UP_MAX only when the person says yes; smaller pieces keep tunnels responsive and cheap to retry
+const UP_RETRY_WAIT = [1000, 2000, 4000, 8000, 12000, 15000, 20000, 30000];
+function sendFile(u) {   // in pieces when large (an entrance refuses a large body: Cloud Run over 32 MB, Cloudflare over 100 MB) → the last answer; u.sent follows the bytes
+  const baseUrl = `api/upload?path=${encodeURIComponent(u.folder)}&name=${encodeURIComponent(u.file.name)}`;
+  const url = `${baseUrl}${u.big ? "&big=1" : ""}`;
+  const sleep = (ms) => new Promise((ok, no) => {
+    const t = setTimeout(() => { u._cancelWait = null; ok(); }, ms);
+    u._cancelWait = () => { clearTimeout(t); u._cancelWait = null; no(new Error("stopped")); };
+  });
+  const post = (q, body, base, timeoutMs) => new Promise((ok, no) => {   // XMLHttpRequest, not fetch: only it tells how far the body went
+    const x = (u.xhr = new XMLHttpRequest());
+    x.open("POST", url + q);
+    x.timeout = timeoutMs;
+    x.setRequestHeader("Content-Type", "application/octet-stream"); x.setRequestHeader("X-Aether", "1");
+    x.upload.onprogress = (e) => { u.sent = base + e.loaded; upDraw(u); };
+    const retryErr = (msg) => { const e = new Error(msg); e.retryable = true; return e; };
+    x.onload = () => {
+      let j = {}; try { j = JSON.parse(x.responseText); } catch {}
+      if (x.status >= 200 && x.status < 300) return ok(j);
+      const err = new Error(j.error || (x.status === 413 ? "too large for the entrance" : x.statusText || `HTTP ${x.status}`));
+      err.retryable = [408, 429, 502, 503, 504].includes(x.status);
+      no(err);
+    };
+    x.onerror = () => no(retryErr("the connection broke"));
+    x.ontimeout = () => no(retryErr("the connection timed out"));
+    x.onabort = () => no(new Error("stopped"));
+    x.send(body);
+  });
+  const withRetry = async (fn) => {
+    for (let i = 0; ; i++) {
+      if (u.stopped) throw new Error("stopped");
+      try {
+        const res = await fn(i);
+        if (u.note) { u.note = ""; upDraw(u); }
+        return res;
+      } catch (err) {
+        if (u.stopped || !err.retryable || i >= UP_RETRY_WAIT.length) {
+          u.note = "";
+          throw err;
+        }
+        u.note = `retrying (${i + 1}/${UP_RETRY_WAIT.length})`;
+        upDraw(u);
+        await sleep(UP_RETRY_WAIT[i]);
+      }
+    }
+  };
+  if (u.file.size <= UP_PIECE) return withRetry(() => post("", u.file, 0, 120000));
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const abortRemote = () => fetch(`api/upload/abort?path=${encodeURIComponent(u.folder)}&name=${encodeURIComponent(u.file.name)}&id=${id}`, {
+    method: "POST", headers: { "X-Aether": "1" }, keepalive: true,
+  }).catch(() => {});
+  const syncOffset = async (fallback) => {
+    try {
+      const r = await fetch(`${baseUrl}&id=${id}`, { headers: { "X-Aether": "1" } });
+      if (r.ok) { const j = await r.json(); if (Number.isFinite(j.received) && j.received >= fallback && j.received <= u.file.size) return j.received; }
+    } catch {}
+    return fallback;
+  };
+  return (async () => {
+    let at = 0, j = {};
+    try {
+      while (at < u.file.size) {
+        j = await withRetry(async (attempt) => {
+          if (attempt > 0) {
+            at = await syncOffset(at);
+            u.sent = at; upDraw(u);
+            if (at >= u.file.size) return j;
+          }
+          const end = Math.min(at + UP_PIECE, u.file.size);
+          const last = end === u.file.size;
+          return post(`&id=${id}&offset=${at}&total=${u.file.size}`, u.file.slice(at, end), at, last ? 0 : 120000);
+        });
+        if (at >= u.file.size) break;
+        const next = Math.min(at + UP_PIECE, u.file.size);
+        at = Number.isFinite(j.received) && j.received >= at && j.received <= u.file.size ? j.received : next;
+      }
+      return j;
+    } catch (err) {
+      await abortRemote();
+      throw err;
+    }
+  })();
+}
+async function upload(dir, items) {
+  const list = await dropped(items);
+  if (!list.length) return;
+  const huge = list.filter(({ file }) => file.size > UP_MAX);
+  const big = huge.length > 0 && confirm(`${huge.length} file(s) are over ${mb(UP_MAX)}:\n${huge.slice(0, 5).map(({ file }) => `${file.name} (${mb(file.size)})`).join("\n")}\n\nSend them anyway, without a size limit?`);
+  clearTimeout(upHide);
+  const mine = list.map(({ path, file }) => ({ file, path, folder: [dir, path].filter(Boolean).join("/"), big: file.size > UP_MAX, state: "wait", sent: 0, why: "" }));
+  UPS.push(...mine); mine.forEach(upDraw);
+  let first = null;
+  for (const u of mine) {
+    if (u.state !== "wait") continue;   // stopped before its turn
+    if (u.file.size > UP_MAX && !big) { u.state = "fail"; u.why = `over ${mb(UP_MAX)}, not sent`; upDraw(u); continue; }
+    u.state = "send"; upDraw(u);
+    try {
+      const j = await sendFile(u);
+      u.state = "done"; u.sent = u.file.size;
+      first ||= u.path ? `${dir ? `${dir}/` : ""}${u.path.split("/")[0]}` : j.path;
+      if (j.unzip_error) { u.state = "fail"; u.why = `added, but not unpacked (${j.unzip_error})`; }
+    } catch (err) { u.state = u.stopped ? "stop" : "fail"; u.why = u.stopped ? "" : err.message; }
+    u.xhr = null; upDraw(u);
+  }
   KIDS.clear(); await kids(""); await loadOpen();
   if (dir) await reveal(dir, true);
   if (first) { FOCUS = first; drawTree(); toFocus(); } else drawTree();
   if (CUR && CUR.kind === "dir" && CUR.path === dir) openDir(dir).catch(() => {});   // the folder on the right shows them too
-  if (failed.length) alert(`Not added or not unpacked (${failed.length} of ${list.length}):\n${failed.slice(0, 10).join("\n")}`);
+  if (UPS.every((x) => x.state === "done" || x.state === "stop")) upHide = setTimeout(() => upClear(true), 4000);   // all went in: away by itself; a failure stays
 }
 function treeDrop() {
   const tree = $("#ftree"), mark = (dir) => {
@@ -1516,13 +2642,33 @@ function treeDrop() {
 window.addEventListener("message", async (e) => {   // only from the frame we opened
   if (!FRAME || e.source !== FRAME.contentWindow || !e.data || typeof e.data.type !== "string") return;
   const d = e.data, o = CUR;
-  if (d.type === "quote.add") addQuotes([{ label: `${o.kind === "app" ? "🧩" : "📄"} ${o.path}${d.label ? ` · ${String(d.label).slice(0, 60)}` : ""}`, text: String(d.text || "").slice(0, 20000), path: o.path,
-    rules: o.kind === "app" && o.app.rules ? `${o.path}/${o.app.rules}` : "" }]);
+  if (d.type === "quote.add") {   // link: a page's own DeepLink (http/https) ―― quoted as it is instead of its path, the chip and the agent read the link (2026-11-30)
+    const link = /^https?:\/\/\S+$/i.test(String(d.link || "")) ? String(d.link).slice(0, 4000) : "";
+    addQuotes([link ? { label: `🔗 ${link}`, text: String(d.text || "").slice(0, 20000) }
+      : { label: `${o.kind === "app" ? "🧩" : "📄"} ${o.path}${d.label ? ` · ${String(d.label).slice(0, 60)}` : ""}`, text: String(d.text || "").slice(0, 20000), path: o.path,
+        rules: o.kind === "app" && o.app.rules ? `${o.path}/${o.app.rules}` : "" }]);
+  }
   else if (d.type === "send") { const ta = $("#say"); ta.value = LS.aetherDraft = (ta.value ? `${ta.value}\n` : "") + String(d.text || ""); growSay(); ta.focus(); }
   else if (d.type === "task.open") { const t = (await api("api/tasks?all=1")).find((x) => x.id === d.id); if (t) openView(t); }
-  else if (d.type === "read") {   // an app reads files of its own folder; a preview reads files of its extension folder
+  else if (d.type === "job.open") { const found = await openJob(String(d.job || (typeof d.id === "string" ? d.id : "") || "")); if (typeof d.id === "number") post("reply", { id: d.id, ok: true, found }); }
+  else if (d.type === "task.run") {   // an app ("run": true) starts a task of its own on the person's click: a new session, so it runs beside the others. The view stays on the app
+    const reply = (x) => post("reply", { id: d.id, ...x }), text = String(d.text || "").trim();
+    const pv = o.kind === "file" && FRAME._grant && FRAME._ext?.run ? FRAME._ext : null;   // a preview the person allowed (spec/preview.md §1.1)
+    if (!pv && (o.kind !== "app" || !o.app.run)) return reply({ ok: false, error: 'only an app whose aether.json says "run": true (or a preview with it that the person allowed) may start a task' });
+    if (!text) return reply({ ok: false, error: "nothing to run" });
+    const q = { n: 1, label: `${pv ? "📄" : "🧩"} ${o.path}${d.label ? ` · ${String(d.label).slice(0, 60)}` : ""}`, text: String(d.quote || "").slice(0, 20000), path: o.path,
+      rules: pv ? pv.rules || "" : o.app.rules ? `${o.path}/${o.app.rules}` : "" };
+    try { const r = await approved("api/send", { text, task: "", agent: AGENT, quotes: [q] }, "▶ Run starts it now, beside that job."); reply({ ok: true, ...(r ? { task: r.task, job: r.job } : {}) }); }
+    catch (err) { reply({ ok: false, error: err.message }); }
+  }
+  else if (d.type === "read") {   // an app reads files of its own folder; a preview reads files of its extension folder (near: beside the open file, when allowed)
     const rel = String(d.path || ""), reply = (x) => post("reply", { id: d.id, ...x }), ext = FRAME._ext;
     if ((o.kind !== "app" && !ext) || !rel || rel.startsWith("/") || rel.split("/").includes("..")) return reply({ ok: false, error: "pages may read only inside their own folder" });
+    if (d.near) {
+      if (o.kind !== "file" || !ext?.near || !FRAME._grant) return reply({ ok: false, error: "only a preview with near that the person allowed reads beside the file" });
+      try { return reply({ ok: true, text: (await api(`api/read?path=${encodeURIComponent([parent(o.path), rel].filter(Boolean).join("/"))}`)).text }); }
+      catch (err) { return reply({ ok: false, error: err.message }); }
+    }
     try {
       if (o.kind === "app") return reply({ ok: true, text: (await api(`api/read?path=${encodeURIComponent(`${o.path}/${rel}`)}`)).text });
       const r = await fetch(`x/${encodeURIComponent(ext.id)}/${rel.split("/").map(encodeURIComponent).join("/")}`);
@@ -1546,20 +2692,95 @@ window.addEventListener("message", async (e) => {   // only from the frame we op
     const fail = (error) => post("reply", { id: d.id, ok: false, error });
     let u; try { u = new URL(String(d.url || "")); } catch { return fail("not a URL"); }
     const port = +u.port, mine = +(location.pathname.match(/\/proxy\/(\d+)\//)?.[1] || location.port);
-    if (o.kind !== "app" || !LOOPBACK.test(u.href) || port === mine) return fail("apps may fetch only from the ports their aether.json names");
-    const f = FRAME, ports = await (f._ports ||= api(`api/files?path=${encodeURIComponent(o.path)}`).then((x) => x.app?.ports || [], () => []));   // the manifest as it is now, once per frame: CUR comes back from localStorage as it was saved
-    if (!ports.includes(port)) return fail("apps may fetch only from the ports their aether.json names");
+    const pv = o.kind === "file" && FRAME._grant ? FRAME._ext : null, no = "apps (and previews the person allowed) may fetch only from the ports their aether.json names";
+    if ((o.kind !== "app" && !pv) || !LOOPBACK.test(u.href) || port === mine) return fail(no);
+    const f = FRAME, ports = pv ? pv.ports || [] : await (f._ports ||= api(`api/files?path=${encodeURIComponent(o.path)}`).then((x) => x.app?.ports || [], () => []));   // the manifest as it is now, once per frame: CUR comes back from localStorage as it was saved
+    if (!ports.includes(port)) return fail(no);
     const method = d.method === "POST" ? "POST" : "GET", type = d.contentType ? { "Content-Type": String(d.contentType) } : {};
     const relay = /\/proxy\/\d+\//.test(location.pathname), near = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
     const via = relay || near ? appUrl(u.href) : `api/port/${port}${u.pathname}${u.search}`;   // another host (Cloud Shell's web preview…): 127.0.0.1 is not reachable from this browser, so the core fetches it
-    const head = relay || near ? type : { ...type, "X-Aether": "1", "X-Aether-App": o.path };
+    const head = relay || near ? type : { ...type, "X-Aether": "1", ...(pv ? { "X-Aether-Preview": pv.id, "X-Aether-File": encodeURIComponent(o.path) } : { "X-Aether-App": o.path }) };
     try {
       const r = await fetch(via, { method, headers: head, body: method === "POST" ? d.body : undefined, cache: "no-store", credentials: "include" });
       const data = await r.arrayBuffer();
       if (FRAME && CUR === o) FRAME.contentWindow.postMessage({ aether: INFO && INFO.protocol, type: "reply", id: d.id, ok: true, status: r.status, statusText: r.statusText, contentType: r.headers.get("Content-Type") || "", data }, "*", [data]);
     } catch (err) { fail(err.message); }
   }
-  else if (d.type === "url.open") { const u = String(d.url || ""); if (/^(https?|mailto):/i.test(u)) window.open(u, "_blank", "noopener"); }   // an outside link in a preview (the frame has no allow-popups)
+  else if (d.type === "ws.open") {
+    const wsFail = (reason) => {
+      post("ws.event", { id: d.id, event: "error" });
+      post("ws.event", { id: d.id, event: "close", code: 1008, reason: String(reason || ""), wasClean: false });
+    };
+    let u; try { u = new URL(String(d.url || "")); } catch { return wsFail("not a URL"); }
+    const port = +u.port, mine = +(location.pathname.match(/\/proxy\/(\d+)\//)?.[1] || location.port);
+    const pv = o.kind === "file" && FRAME._grant ? FRAME._ext : null, no = "apps (and previews the person allowed) may open WebSockets only to the ports their aether.json names";
+    if ((o.kind !== "app" && !pv) || !LOOPBACK_WS.test(u.href) || port === mine) return wsFail(no);
+    const f = FRAME, ports = pv ? pv.ports || [] : await (f._ports ||= api(`api/files?path=${encodeURIComponent(o.path)}`).then((x) => x.app?.ports || [], () => []));
+    if (FRAME !== f || CUR !== o) return;
+    if (!ports.includes(port)) return wsFail(no);
+    const relay = /\/proxy\/\d+\//.test(location.pathname), near = /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+    if (!relay && !near) return wsFail("WebSocket relay requires local or /proxy/");
+    const target = appUrl(u.href.replace(/^ws/i, "http")).replace(/^http/i, "ws");
+    let ws;
+    try {
+      ws = Array.isArray(d.protocols) && d.protocols.length ? new WebSocket(target, d.protocols) : new WebSocket(target);
+      ws.binaryType = "arraybuffer";
+    } catch (err) { return wsFail(err.message); }
+    FRAME_WS.set(d.id, ws);
+    ws.onopen = () => { if (FRAME === f && CUR === o) post("ws.event", { id: d.id, event: "open", protocol: ws.protocol || "", extensions: ws.extensions || "" }); };
+    ws.onmessage = (ev) => {
+      if (FRAME !== f || CUR !== o) return;
+      if (ev.data instanceof ArrayBuffer) f.contentWindow.postMessage({ aether: INFO && INFO.protocol, type: "ws.event", id: d.id, event: "message", data: ev.data }, "*", [ev.data]);
+      else post("ws.event", { id: d.id, event: "message", data: String(ev.data) });
+    };
+    ws.onerror = () => { if (FRAME === f && CUR === o) post("ws.event", { id: d.id, event: "error" }); };
+    ws.onclose = (ev) => {
+      if (FRAME_WS.get(d.id) === ws) FRAME_WS.delete(d.id);
+      if (FRAME === f && CUR === o) post("ws.event", { id: d.id, event: "close", code: ev.code, reason: ev.reason, wasClean: ev.wasClean });
+    };
+  }
+  else if (d.type === "ws.send") {
+    const ws = FRAME_WS.get(d.id);
+    if (ws && ws.readyState === 1) ws.send(d.data);
+  }
+  else if (d.type === "ws.close") {
+    const ws = FRAME_WS.get(d.id);
+    if (ws) {
+      FRAME_WS.delete(d.id);
+      try { d.code != null ? ws.close(d.code, d.reason || "") : ws.close(); } catch {}
+    }
+  }
+  else if (d.type === "image") {   // a picture, video or HTML page a preview embeds: the frame's own <img>/<video>/<iframe> carries no cookie through a cookie-authenticated relay, so the shell reads it from files/
+    const rel = String(d.path || "").replace(/^\/+/, ""), fail = (error) => post("reply", { id: d.id, ok: false, error }), f = FRAME;
+    if (!f._ext || o.kind !== "file" || !rel || rel.split("/").includes("..") || !/\.(png|jpe?g|gif|webp|svg|avif|bmp|ico|apng|mp4|m4v|webm|mov|ogv|html?|xhtml)$/i.test(rel)) return fail("previews may read only pictures, videos or HTML in the data folder");
+    try {
+      let data, contentType = "";
+      if (AV.test(rel)) {
+        data = await bytes(rel);
+        const x = extOf(rel);
+        contentType = `video/${x === "mov" ? "quicktime" : x === "ogv" ? "ogg" : x === "m4v" ? "mp4" : x}`;
+      } else {
+        const r = await fetch(`files/${rel.split("/").map(encodeURIComponent).join("/")}`, { credentials: "include" });
+        if (!r.ok) throw new Error(r.statusText || String(r.status));
+        contentType = r.headers.get("Content-Type") || "";
+        data = await r.arrayBuffer();
+      }
+      if (FRAME === f && CUR === o) f.contentWindow.postMessage({ aether: INFO && INFO.protocol, type: "reply", id: d.id, ok: true, contentType, data }, "*", [data]);
+    } catch (err) { fail(err.message); }
+  }
+  else if (d.type === "bytes") {   // streaming preview fallback when the frame cannot load the URL directly (e.g. cookie-authenticated relay)
+    const f = FRAME, fail = (error) => { if (FRAME === f && CUR === o) post("reply", { id: d.id, ok: false, error }); };
+    if (!f._ext?.stream || o.kind !== "file") return fail("only streaming previews may ask for the file bytes");
+    try {
+      const data = await bytes(o.path, f._abort?.signal, (loaded, total) => {
+        if (FRAME === f && CUR === o) post("bytes.progress", { id: d.id, loaded, total });
+      });
+      if (FRAME === f && CUR === o) post("reply", { id: d.id, ok: true, data });
+    } catch (err) { if (err?.name !== "AbortError") fail(err.message); }
+  }
+  else if (d.type === "url.open") {   // an outside link in a preview (the frame has no allow-popups). ms-outlook: / googlegmail: = the Outlook / Gmail app on a phone, with a mail set up (2026-10-31): handed to the OS, not a tab
+    const u = String(d.url || ""); if (/^(https?|mailto):/i.test(u)) window.open(reachUrl(u), "_blank", "noopener"); else if (/^(ms-outlook|googlegmail):/i.test(u)) location.href = u;
+  }
   else if (d.type === "file.open") {   // a link in a preview: open that workspace file or folder here (the page resolved the path)
     const rel = String(d.path || "").replace(/^\/+|\/+$/g, ""), reply = (x) => post("reply", { id: d.id, ...x });
     if (rel.split("/").includes("..")) return reply({ ok: false, error: "outside the workspace" });
@@ -1570,21 +2791,44 @@ window.addEventListener("message", async (e) => {   // only from the frame we op
   else if (d.type === "bar") extBar(d.items);
   else if (d.type === "ui.reply" && UIQ.has(d.id)) { const r = UIQ.get(d.id); UIQ.delete(d.id); d.ok ? r.ok(d.result) : r.ng(new Error(d.error)); }   // 🖱 the framed page answered
   else if (d.type === "fullscreen" && !d.on && FULL === FRAME && document.fullscreenElement) document.exitFullscreen().catch(() => {});   // the page ends its show (the frame cannot: the full-screen element is in this document)
+  else if (d.type === "fullscreen" && !d.on && document.body.classList.contains("pfull")) pseudoFull(false);   // …or the window-covering stand-in (no Fullscreen API)
   else if (d.type === "download" && d.data instanceof ArrayBuffer) {   // bytes the page made (an MP4 it encoded…): the frame cannot download them itself
     const u = URL.createObjectURL(new Blob([d.data], { type: String(d.mime || "application/octet-stream") }));
-    el("a", { href: u, download: String(d.name || "download").split(/[\\/]/).pop() || "download" }).click(); setTimeout(() => URL.revokeObjectURL(u), 60000);
+    triggerDownload(u, String(d.name || "download").split(/[\\/]/).pop() || "download");
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
   }
-  else if (d.type === "download" && o.kind === "file") el("a", { href: fileUrl(o.path), download: o.path.split("/").pop() }).click();
+  else if (d.type === "export") {   // an app saves an exported file (MP4, PPTX, PDF, zip…) into <workspace>/extensions/outputs/<app-id>/
+    const reply = (x) => post("reply", { id: d.id, ...x });
+    if (o.kind !== "app" || !(d.data instanceof ArrayBuffer)) return reply({ ok: false, error: "only apps may export an ArrayBuffer" });
+    const name = String(d.name || "export").split(/[\\/]/).pop() || "export";
+    const appId = String((o.app && o.app.id) || o.name || "app").replace(/[^A-Za-z0-9_.-]/g, "_") || "app";
+    const outDir = `extensions/outputs/${appId}`;
+    try {
+      const r = await fetch(`api/upload?path=${encodeURIComponent(outDir)}&name=${encodeURIComponent(name)}`, {
+        method: "POST", headers: { "Content-Type": String(d.mime || "application/octet-stream"), "X-Aether": "1" }, body: d.data,
+      });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || r.statusText);
+      refreshTree().catch(() => {});
+      reply({ ok: true, path: j.path });
+    } catch (err) { reply({ ok: false, error: err.message }); }
+  }
+  else if (d.type === "download" && o.kind === "file") downloadFile(o.path);
 });
 
 // ---------- start ----------
 function composerEvents() {
   const ta = $("#say");
   ta.value = LS.aetherDraft || "";
-  ta.addEventListener("input", (e) => { LS.aetherDraft = ta.value; growSay(); if (!e.isComposing) { atSel = 0; drawAt(); } });
-  ta.addEventListener("compositionend", () => setTimeout(drawAt));
+  // While an IME is composing, the box is not touched (2026-10-29 "the dakuten turn into ☻"): iOS Safari commits the marked text when the
+  // textarea's height or scroll is rewritten mid-composition, so the kana keyboard's dakuten key turned into its emoticon key (a ☻ went in) and text doubled.
+  // It came back on 2026-11-21: e.isComposing alone let writes through (the ResizeObserver below, fitViewport as the candidate bar moves the
+  // keyboard, and an input whose isComposing iOS leaves false) ―― so COMPOSING follows the composition events, and a keystroke writes only on a new line
+  ta.addEventListener("compositionstart", () => { COMPOSING = true; });
+  ta.addEventListener("input", (e) => { LS.aetherDraft = ta.value; if (COMPOSING || e.isComposing || e.inputType === "insertCompositionText") return; growSay(6, true); atSel = 0; drawAt(); });
+  ta.addEventListener("compositionend", () => { COMPOSING = false; setTimeout(() => { growSay(); drawAt(); fitViewport(); }); });
   ta.addEventListener("click", () => { if (!$("#atmenu").hidden) drawAt(); });
-  ta.addEventListener("blur", () => { CARET = [ta.selectionStart, ta.selectionEnd]; closeAt(); });
+  ta.addEventListener("blur", () => { COMPOSING = false; CARET = [ta.selectionStart, ta.selectionEnd]; closeAt(); });
   ta.addEventListener("paste", pasteImages);
   ta.addEventListener("keydown", (e) => {
     if (!$("#atmenu").hidden && !e.isComposing) {
@@ -1599,27 +2843,80 @@ function composerEvents() {
   $("#send-more").addEventListener("click", (e) => { e.stopPropagation(); sendMenu($("#send-menu").hidden); });
   $("#mic").addEventListener("click", micToggle);
   $("#send-menu").addEventListener("click", (e) => {
+    const f = e.target.closest("button[data-folder]");
+    if (f) { sendMenu(false); return show({ path: f.dataset.folder, dir: true }); }   // 📁: the agent's folder in Files (the agent stays as it was)
     const a = e.target.closest("button[data-agent]");
-    if (a) { setAgent(a.dataset.agent, true); sendMenu(false); return ta.focus(); }   // picking an agent does not send
+    if (a && "axis" in a.dataset) {   // one option of one axis (a model, an effort): the others stay as picked, and the menu stays open for the next axis
+      const ag = agentOf(a.dataset.agent), ids = (ag.variants || []).map((v) => v.id), dflt = (ag.variants || []).find((v) => v.default)?.id || ids[0] || "";
+      const parts = (ids.includes(ag.variant) ? ag.variant : dflt).split(".");
+      parts[+a.dataset.axis] = a.dataset.opt;
+      setAgent(a.dataset.agent, true); setVariant(a.dataset.agent, parts.join(".")); return;
+    }
+    if (a) { setAgent(a.dataset.agent, true); if ("variant" in a.dataset) setVariant(a.dataset.agent, a.dataset.variant); sendMenu(false); return ta.focus(); }   // picking an agent (or one of its settings) does not send
     const b = e.target.closest("button[data-mode]"); if (b) { sendMenu(false); send(b.dataset.mode); }
   });
   document.addEventListener("click", (e) => { if (!e.target.closest("#sendbox")) sendMenu(false); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#send-menu").hidden) { sendMenu(false); $("#send-more").focus(); } });
-  $("#agents").replaceChildren(...INFO.agents.map((a) => el("button", { type: "button", role: "menuitemradio", "data-agent": a.id, "aria-checked": "false", disabled: a.disabled ? "" : null, title: a.disabled || null },
-    a.label, a.disabled ? el("small", {}, a.disabled) : a.spare ? el("small", {}, "Spare copy from the core (this workspace has no extensions/ with it)") : null)));
+  drawAgents();
   setAgent(INFO.agent);
   window.addEventListener("focus", pullAgent);
   growSay(); new ResizeObserver(() => growSay()).observe($("#composer"));
   QUOTES = numbered(QUOTES); drawDest();
 }
 let busy = false;
+var UPDATES = 0, EXT_UPDATES = 0, CORE_UPDATE = null, EXT_OUT = 0;   // var: filesEvents() may draw it before this line runs
+function drawUpdates(n, extN = EXT_UPDATES, core = CORE_UPDATE, outN = EXT_OUT) {   // what waits to come in (↓ red: extension commits, a core update) and to go out (↑ blue: Push): badges on ⚙, Extensions, Core, and #verup
+  UPDATES = n; EXT_UPDATES = extN; CORE_UPDATE = core; EXT_OUT = outN;
+  const coreN = core?.available ? Math.max(1, +core.behind || 1) : 0;
+  const tips = [];
+  if (coreN) tips.push(`AetherRSI update available${core.version ? ` (v${core.version})` : core.commit ? ` (${core.commit})` : ""}: ⚙ › Core`);
+  if (extN) tips.push(`${extN} new commit${extN > 1 ? "s" : ""} in the extension repositories: ⚙ › Extensions › Sync`);
+  const outTip = outN ? `${outN} change${outN > 1 ? "s" : ""} not pushed yet (commits, or a clone with edits): ⚙ › Extensions › Push` : "";
+  if (outN) tips.push(outTip);
+  const tip = tips.join(" · ");
+  const badge = (b, count, label, kind = "", arrow = "") => {   // kind "out": blue, what waits to go out; else red, what waits to come in
+    if (!b) return;
+    let c = b.querySelector(`.nbadge[data-k="${kind}"]`);
+    if (!count) { c?.remove(); return; }
+    if (!c) {   // ↓ before ↑, whichever came first
+      c = el("span", { class: "nbadge", "data-k": kind });
+      const out = kind !== "out" && b.querySelector('.nbadge[data-k="out"]');
+      out ? out.before(c) : b.append(c);
+    }
+    c.classList.toggle("out", kind === "out");
+    c.textContent = arrow + (count > 99 ? "99+" : String(count));
+    c.title = label;
+    c.setAttribute("aria-label", label);
+  };
+  const gear = $("#fws");   // one count on ⚙: what comes in when there is any (red), else what goes out (blue)
+  if (gear) { gear.querySelectorAll(".nbadge").forEach((x) => x.remove()); badge(gear, n || outN, tip, n ? "" : "out"); }
+  badge($('#setnav [role="tab"][data-pane="ext"]'), extN, extN ? `${extN} new commit${extN > 1 ? "s" : ""} in the extension repositories: Sync pulls them` : "", "", "↓");
+  badge($('#setnav [role="tab"][data-pane="ext"]'), outN, outTip, "out", "↑");
+  badge($('#setnav [role="tab"][data-pane="core"]'), coreN, coreN ? `AetherRSI update available` : "");
+  const vu = $("#verup");
+  if (vu) {
+    vu.hidden = !coreN && !core?.restart;
+    if (!coreN && core?.restart) {   // the code on disk changed under the running core (pip install / git pull in a terminal)
+      vu.replaceChildren(mui("RestartAlt", { class: "inl" }), " Restart");
+      vu.title = "AetherRSI was updated on disk while it ran — click to open Settings › Core and restart it";
+    } else if (coreN) {
+      const what = core.version ? `v${core.version}` : core.commit ? core.commit : "new";
+      vu.replaceChildren(mui("Autorenew", { class: "inl" }), ` Update ${what}`);
+      vu.title = "An update for AetherRSI is available — click to open Settings › Core";
+    }
+  }
+}
 async function poll() {
   tick();
   if (busy || document.hidden) return;
   busy = true;
   try {
-    const { rev, reloading } = await api("api/poll");
+    const { rev, reloading, hold = 0, taking = false, updates = 0, ext_updates = updates, core_update = null, ext_outgoing = 0 } = await api("api/poll");
     down(null);
+    if (updates !== UPDATES || ext_updates !== EXT_UPDATES || ext_outgoing !== EXT_OUT || JSON.stringify(core_update) !== JSON.stringify(CORE_UPDATE)) {
+      drawUpdates(updates, ext_updates, core_update, ext_outgoing);
+    }
+    if (hold !== HOLD.stamp || taking !== HOLD.taking) { const opened = hold && !HOLD.stamp; HOLD.stamp = hold; HOLD.taking = taking; holdRefresh(opened); }
     if (rev !== REV) {
       REV = rev; RELOADING = !!reloading;
       await sync();
@@ -1636,11 +2933,64 @@ function down(err) {
   w.hidden = !err;
   if (err) { w.replaceChildren(...lead(`⚠ ${err.body?.down ? err.message : `The core does not answer (${err.message})`}`)); w.title = err.message; }
 }
-function wsDialog(required) {   // the workspace folder: asked on a fresh install (no cancel), changeable later unless --workspace fixed it
+function drawAgents() {   // Send ▾: every agent not turned off (⚙ Settings › Agents), its settings indented under it
+  $("#agents").replaceChildren(...INFO.agents.filter((a) => !a.off).flatMap((a) => [el("div", { class: "arow" }, el("button", { type: "button", role: "menuitemradio", "data-agent": a.id, "aria-checked": "false", disabled: a.disabled ? "" : null, title: a.disabled || null },
+    a.label, a.disabled ? el("small", {}, a.disabled) : a.spare ? el("small", {}, "Spare copy from the core (this workspace has no extensions/ with it)") : null),
+    a.folder ? el("button", { type: "button", class: "afold", "data-folder": a.folder, title: `Show its folder in Files: ${a.folder}`, "aria-label": `Show the folder of ${a.label} in Files` }, mui("FolderOpen")) : null),
+    ...(a.axes?.length && !a.disabled ? a.axes.flatMap((x, k) => [el("div", { class: "avar-axis" }, x.label), ...x.options.map((o) => el("button", { type: "button", role: "menuitemradio", class: "avar-item",
+      "data-agent": a.id, "data-axis": String(k), "data-opt": o.id, "aria-checked": "false", title: `${a.label}: ${x.label} ${o.label}` }, pickBadge(o), o.label))]) : []),
+    ...((a.axes?.length ? a.variants?.filter((v) => v.id.split(".").length !== a.axes.length) : a.variants)?.length && !a.disabled
+      ? [...(a.axes?.length ? [{ head: "This machine" }] : a.variants.some((v) => v.default) ? [] : [{ id: "", label: "Default" }]), ...(a.axes?.length ? a.variants.filter((v) => v.id.split(".").length !== a.axes.length) : a.variants)].map((v) => v.head ? el("div", { class: "avar-axis" }, v.head) : el("button", { type: "button", role: "menuitemradio", class: "avar-item", "data-agent": a.id, "data-variant": v.id, "aria-checked": "false",
+      title: v.id ? `${a.label} with ${v.label}` : `${a.label} as it is (no setting of ⚙ Settings › Agents added)` }, pickBadge(v), v.label)) : [])]));   // each setting with the mark Send shows when it is picked
+}
+function drawWarn() {
+  const w = $("#warn"), n = INFO.errors.length;
+  w.hidden = !n;
+  if (n) { w.replaceChildren(...lead(`⚠ ${n} extension(s) skipped`)); w.title = INFO.errors.join("\n"); }
+}
+async function refreshInfo() {   // ⚙ Settings changed the extensions: what Send ▾ and the files open with, without reloading the page
+  const i = await api("api/info");
+  Object.assign(INFO, { agents: i.agents, previews: i.previews, agent: i.agent, errors: i.errors });
+  drawAgents(); setAgent(AGENT); drawWarn();
+}
+const envText = (env) => Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join("\n");
+function envOf(text, what) {   // "NAME=value" per line (# and empty lines skipped) → {NAME: value}
+  const out = {};
+  for (const [n, line] of String(text || "").split("\n").entries()) {
+    const t = line.trim(); if (!t || t.startsWith("#")) continue;
+    const m = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+    if (!m) throw new Error(`${what}, line ${n + 1}: write NAME=value`);
+    out[m[1]] = m[2].trim();
+  }
+  return out;
+}
+const slugOf = (s) => String(s).toLowerCase().normalize("NFKD").replace(/[^a-z0-9._-]+/g, "-").replace(/^[-._]+|-+$/g, "").slice(0, 40) || "setting";
+function wsDialog(required, pane = "ws") {   // ⚙ Settings: the workspace folder (asked on a fresh install, no cancel; fixed by --workspace), and the panes the menu switches
   const d = $("#wsdlg"), err = $("#wserr"), note = $("#wsnote"), inp = $("#wspath"), ok = $("#wsok");
+  const tabs = [...$("#setnav").querySelectorAll('[role="tab"]')], panes = [...d.querySelectorAll(".setpane")];
+  for (const t of tabs) if (!t.querySelector(".mui")) t.prepend(mui(t.dataset.icon));
+  if (!$("#setclose").firstChild) $("#setclose").append(mui("Close"));
+  const showPane = (name) => {
+    for (const t of tabs) { const on = t.dataset.pane === name; t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1; }
+    for (const p of panes) p.hidden = p.dataset.pane !== name;
+    err.hidden = true; LS.aetherSetPane = name;
+    if (["ext", "agents", "previews"].includes(name)) sxLoad();
+    if (name === "core") coreLoad();
+  };
+  for (const t of tabs) t.onclick = () => showPane(t.dataset.pane);
+  $("#setnav").onkeydown = (e) => {   // ↑ ↓ (← → when the menu is a row) move between the panes, as a tab list does
+    const k = tabs.indexOf(document.activeElement); if (k < 0) return;
+    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]; if (!step) return;
+    e.preventDefault(); const t = tabs[(k + step + tabs.length) % tabs.length]; t.focus(); showPane(t.dataset.pane);
+  };
+  $("#setnav").hidden = required;   // the first setup is the folder alone
+  $("#setclose").hidden = required;
+  $("#setclose").onclick = () => d.close();
+  inp.disabled = ok.disabled = !!INFO.workspace_fixed;   // --workspace fixed the folder: the header's name and the other panes still work
   inp.value = INFO.workspace_path || ""; err.hidden = true;
-  note.hidden = !(required || INFO.workspace_error);
-  note.replaceChildren(...lead(INFO.workspace_error ? `⚠ ${INFO.workspace_error}` : "No workspace is set yet. Enter the folder to work in; it is saved for the next start."));
+  note.hidden = !(required || INFO.workspace_error || INFO.workspace_fixed);
+  note.replaceChildren(...lead(INFO.workspace_error ? `⚠ ${INFO.workspace_error}` : INFO.workspace_fixed ? "Given at start with --workspace (or AETHER_WORKSPACE): restart without it to change the folder here."
+    : "No workspace is set yet. Enter the folder to work in; it is saved for the next start."));
   $("#wscancel").hidden = required;
   d.oncancel = (e) => { if (required) e.preventDefault(); };   // Esc cannot skip the first setup
   $("#wscancel").onclick = () => d.close();
@@ -1651,17 +3001,639 @@ function wsDialog(required) {   // the workspace folder: asked on a fresh instal
   };
   $("#wsform").onsubmit = (e) => { e.preventDefault(); use(inp.value); };
   const recent = INFO.recent || [];   // the folders used last (the core keeps them): one click switches
-  $("#wsrecent").hidden = !recent.length;
+  $("#wsrecent").hidden = !recent.length || INFO.workspace_fixed;
   $("#wslist").replaceChildren(...recent.map((p) => {
     const at = p.lastIndexOf("/"), cur = p === INFO.workspace_path;
     return el("button", { type: "button", title: p, disabled: cur ? "" : null, onclick: () => use(p) },
       el("b", {}, p.slice(at + 1)), el("small", {}, el("bdi", {}, p.slice(0, at) || "/")), cur ? el("em", {}, "current") : null);
   }));
-  const v = INFO.vertex || {};   // shown, never set here: the page is an API anyone on this machine can call (aether setup vertex, in a terminal)
-  $("#wsvertex").hidden = false;
-  $("#wsvtext").textContent = v.auth === "none" ? "Not set: agents use their own defaults" :
-    `Project ${v.project} · ${v.region || "global"} · signed in with ${v.auth === "key" ? "a key file (the path stays in settings.json)" : "your own account (ADC)"}`;
-  d.showModal(); inp.focus(); inp.select();
+  const tr = $("#wstrust"), tlist = $("#wstlist");   // run permission: what `aether trust` does in a terminal, granted by the person here
+  const drawTrust = (st) => {
+    tr.hidden = false;
+    $("#wsttext").replaceChildren(muiText(st.workspace_trusted
+      ? "{LockOpen} The workspace is trusted: its own code may run."
+      : "{Lock} The workspace is not trusted: its own extensions/ do not run, and agents start without its settings, hooks and MCP servers."));
+    tlist.replaceChildren(...st.trusted.map((p) => el("div", { class: "wst", role: "listitem" }, el("bdi", { title: p }, p),
+      el("button", { type: "button", title: `Stop trusting ${p}`, "aria-label": `Stop trusting ${p}`, onclick: () => setTrust(p, false) }, mui("Close")))));
+    tlist.hidden = !st.trusted.length;
+  };
+  const setTrust = async (path, on) => {
+    if (on && !confirm(`Allow the code in this folder to run?\n\n${path}\n\nIts extensions/ may run commands, and agents load its settings, hooks and MCP servers. Trust only folders whose code you know.`)) return;
+    err.hidden = true;
+    try { drawTrust(await api("api/trust", { path, on })); location.reload(); }   // the extensions were scanned under the old permission
+    catch (x) { err.replaceChildren(...lead(`❌ ${x.message}`)); err.hidden = false; }
+  };
+  $("#wstrustbtn").onclick = () => setTrust(inp.value.trim() || INFO.workspace_path, true);
+  $("#wstrustbtn").title = inp.value.trim() || INFO.workspace_path || "";
+  const drawGrants = () => {   // previews allowed to do more than show a file (spec/preview.md §1.1): one row per preview or file, × takes it back
+    const rows = Object.entries(INFO.grants || {}).flatMap(([id, g]) => [...(g.all ? [[id, null]] : []), ...(g.files || []).map((f) => [id, f])]);
+    $("#wsgrant").hidden = !rows.length;
+    $("#wsglist").replaceChildren(...rows.map(([id, f]) => {
+      const label = (INFO.previews.find((x) => x.id === id) || { label: id }).label, what = f ? `${label} · ${f}` : `${label} · every file`;
+      return el("div", { class: "wst", role: "listitem" }, el("bdi", { title: what }, what),
+        el("button", { type: "button", title: `Take back: ${what}`, "aria-label": `Take back: ${what}`, onclick: async () => {
+          try { INFO.grants = (await api("api/config", { grant: { id, ...(f ? { file: f } : {}), on: false } })).grants; drawGrants(); if (CUR?.kind === "file") openFile(CUR.path); }
+          catch (x) { err.replaceChildren(...lead(`❌ ${x.message}`)); err.hidden = false; }
+        } }, mui("Close")));
+    }));
+  };
+  drawGrants();
+  api("api/trust").then(drawTrust).catch(() => { tr.hidden = true; });
+  const tname = $("#wstname"), tok = $("#wstok");   // the header's name (config title): shared by every device, like the stars
+  tname.value = INFO.title || ""; tok.textContent = "";
+  tname.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#wstsave").click(); } };   // not the folder form's submit
+  $("#wstsave").onclick = async () => {
+    err.hidden = true; tok.textContent = "";
+    try { INFO.title = (await api("api/config", { title: tname.value })).title || ""; tname.value = INFO.title; drawTitle(); tok.textContent = "Saved."; }
+    catch (x) { err.replaceChildren(...lead(`❌ ${x.message}`)); err.hidden = false; }
+  };
+  const vok = $("#wsvok"), vkey = $("#wsvkey");   // model access: what `aether setup vertex` does in a terminal, set by the person here
+  const pick = (p) => { $("#wsvai").hidden = $("#wsvaim").hidden = p !== "aistudio"; $("#wsvvx").hidden = p !== "vertex"; if (p === "aistudio") loadModels(); };   // the provider's own fields
+  let modelsFor = "";   // the key the list was asked with (asked again when the key changes)
+  const loadModels = async (force) => {   // every model the key may call, as Google lists them; the one in use first
+    const sel = $("#wsvaimodel"), cur = (INFO.vertex || {}).aistudio_model || "", key = (INFO.vertex || {}).aistudio_key || "";
+    if (!key) { sel.replaceChildren(el("option", { value: "" }, "Save your key first to see its models")); return; }
+    if (!force && modelsFor === key && sel.options.length > 1) return;
+    sel.replaceChildren(el("option", { value: "" }, "Asking Google for the models…"));
+    try {
+      const r = await api("api/vertex/models"); modelsFor = key;
+      sel.replaceChildren(el("option", { value: "" }, cur ? `Keep: ${cur}` : "Keep: the agent's default (gemini-3.8-flash)"),
+        ...r.models.map((m) => el("option", { value: m.id }, m.label ? `${m.id} · ${m.label}` : m.id)));
+    } catch (x) { sel.replaceChildren(el("option", { value: "" }, `Could not list the models: ${x.message}`)); }
+  };
+  const drawVertex = (st) => {
+    $("#wsvertex").hidden = false;
+    const prov = st.provider || (st.auth === "none" ? "none" : "vertex");
+    $("#wsvtext").textContent = prov === "aistudio" ? `Google AI Studio · a personal key ${st.aistudio_key || ""} · model ${st.aistudio_model || "gemini-3.8-flash (default)"}` :
+      st.auth === "none" ? "Not set: agents use their own defaults" :
+      `Vertex AI · project ${st.project} · ${st.region || "global"} · signed in with ${st.auth === "key" ? `the key file ${st.key || ""}` : "your own account (ADC)"}`;
+    for (const r of document.querySelectorAll('input[name="wsvprov"]')) r.checked = r.value === prov;
+    pick(prov);
+    $("#wsvproject").value = st.project || ""; $("#wsvregion").value = st.region || "global";
+    vkey.replaceChildren(el("option", { value: "" }, st.key ? `Keep: ${st.key}` : "Keep as it is"),
+      ...st.keys.filter((k) => !(st.key_in_keys && k === st.key)).map((k) => el("option", { value: k }, `Key file: ${k}`)),
+      el("option", { value: "adc" }, "Your own sign-in (ADC)"));
+  };
+  const vfail = (x) => { vok.textContent = ""; err.replaceChildren(...lead(`❌ ${x.message}`)); err.hidden = false; };
+  for (const id of ["#wsvproject", "#wsvregion"]) $(id).onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#wsvsave").click(); } };   // not the folder form's submit
+  $("#wsvsave").onclick = async () => {
+    err.hidden = true; vok.textContent = "";
+    try { drawVertex(INFO.vertex = await api("api/vertex", { provider: "vertex", project: $("#wsvproject").value.trim(), region: $("#wsvregion").value.trim(), key: vkey.value })); vok.textContent = "Saved: agents use it from their next task."; }
+    catch (x) { vfail(x); }
+  };
+  for (const r of document.querySelectorAll('input[name="wsvprov"]')) r.onchange = () => pick(r.value);   // shown, not saved, until Save
+  $("#wsvaikey").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#wsvaisave").click(); } };
+  $("#wsvaisave").onclick = async () => {
+    err.hidden = true; vok.textContent = "";
+    try {
+      const model = $("#wsvaimodel").value;
+      drawVertex(INFO.vertex = await api("api/vertex", { provider: "aistudio", api_key: $("#wsvaikey").value.trim(), model }));
+      $("#wsvaikey").value = ""; loadModels(true);
+      const ag = INFO.vertex.agent;
+      vok.textContent = `Saved: agents use AI Studio${model ? ` (${model})` : ""} from their next task (${ag === "gemini" ? "Gemini is the default agent now" : `the default agent stays ${agentOf(ag).label || ag}`}).`;
+    } catch (x) { vfail(x); }
+  };
+  $("#wsvaitest").onclick = async () => {   // one tiny call now: free-tier models are often busy
+    const m = $("#wsvaimodel").value || (INFO.vertex || {}).aistudio_model || "gemini-3.8-flash", res = $("#wsvaires");
+    res.className = ""; res.textContent = `Trying ${m} (then the fallbacks)…`;
+    try { const r = await api("api/vertex/models/test", { model: m }); res.className = r.ok ? "ok" : "ng"; res.textContent = r.ok ? `OK: ${r.message}` : `${m}: ${r.message}`; }   // ok when any of the fallbacks answers
+    catch (x) { res.className = "ng"; res.textContent = `${m}: ${x.message}`; }
+  };
+  $("#wsvup").onclick = () => $("#wsvfile").click();
+  $("#wsvfile").onchange = async () => {   // the file goes as it is to the core (never into the workspace); then pick it and Save
+    const f = $("#wsvfile").files[0]; $("#wsvfile").value = ""; if (!f) return;
+    err.hidden = true; vok.textContent = "";
+    try {
+      const r = await fetch(`api/vertex/key?name=${encodeURIComponent(f.name)}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Aether": "1" }, body: f });
+      const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.statusText);
+      drawVertex(j); vkey.value = f.name; vok.textContent = `Brought in ${f.name}: Save to use it.`;
+    } catch (x) { vfail(x); }
+  };
+  drawVertex({ auth: "none", keys: [], ...INFO.vertex });
+  api("api/vertex").then((st) => drawVertex(INFO.vertex = st)).catch(() => {});
+
+  // ---- Extensions · Agents · Previews: settings.json, written by the core (GET/POST api/settings) ----
+  const fail = (x) => { err.replaceChildren(...lead(`❌ ${x.message}`)); err.hidden = false; };
+  let SX = null, again = null, saved = "", ghTimer = null, ghFlow = null;
+  const opened = new Set();   // agents whose settings are open: they stay open when the list is drawn again (after a save)
+  const sxLoad = async () => {
+    clearTimeout(again);
+    try {
+      const was = SX && SX.extensions.some((r) => r.state === "syncing");
+      SX = await api("api/settings"); drawSx(); takeLinkAsk();
+      const busy = SX.extensions.some((r) => r.state === "syncing");
+      if (busy && d.open) again = setTimeout(sxLoad, 1000);   // a clone runs beside the requests: its state is asked again until it ends
+      if (was && !busy) { refreshInfo().catch(() => {}); refreshTree().catch(() => {}); $("#sxok").textContent = ""; }   // the row says Synced or Failed now
+    } catch (x) { fail(x); }
+  };
+  const post = async (body, done) => {
+    err.hidden = true;
+    try { SX = await api("api/settings", body); drawSx(); await refreshInfo(); if (done) done(); if (SX.extensions.some((r) => r.state === "syncing")) again = setTimeout(sxLoad, 1000); }
+    catch (x) { saved = ""; fail(x); }
+  };
+  const sw = (on, label, onclick) => el("button", { type: "button", role: "switch", class: "switch", "aria-checked": String(on), "aria-label": label, title: on ? `On ―― click to turn it off on this machine` : "Off ―― click to turn it on", onclick });
+  const stateChip = (r) => r.state === "syncing" ? el("span", { class: "sstate wait" }, mui("Sync"), "Syncing…")
+    : r.state === "failed" ? el("span", { class: "sstate ng" }, mui("Error"), "Failed") : r.state === "waiting" ? el("span", { class: "sstate wait" }, mui("HourglassEmpty"), "Not synced yet")
+    : el("span", { class: "sstate", title: r.at ? `Synced ${new Date(r.at * 1000).toLocaleString()}` : null }, mui("CheckCircle"), r.repo ? "Synced" : "Found");
+  const AUTH = { none: "public", ssh: "SSH key", token_file: "token", token_env: "token from env", github: "GitHub" };
+  const sxauth = $("#sxauth");
+  const drawAuth = () => { $("#sxtok").hidden = !["token_file", "token_env"].includes(sxauth.value); $("#sxtoken").hidden = sxauth.value !== "token_file"; $("#sxenv").hidden = sxauth.value !== "token_env"; };
+  const loadGhRepos = async (accId) => {
+    const pick = $("#sxghpick"), sel = $("#sxghrepo"), gok = $("#sxghok");
+    err.hidden = true; gok.className = ""; gok.textContent = "Loading repositories…";
+    try {
+      const r = await api(`api/github/repos?account=${encodeURIComponent(accId)}`);
+      sel.replaceChildren(...(r.repos || []).map((x) => el("option", { value: x.clone_url, "data-branch": x.default_branch || "", "data-acc": r.account },
+        `${x.full_name}${x.private ? " (private)" : ""}`)));
+      pick.hidden = !(r.repos || []).length;
+      if ((r.repos || []).length) {
+        gok.textContent = `${r.repos.length} repositories loaded for @${accId}.`;
+      } else {
+        const acc = (SX?.github?.accounts || []).find((a) => a.id === accId);
+        const isApp = acc?.kind === "app";
+        const hasRepo = /(^|[\s,])repo([\s,]|$)/.test(acc?.scope || "");
+        gok.className = !isApp && !hasRepo ? "ng" : "";
+        gok.textContent = !isApp && !hasRepo
+          ? `Signed-in token for @${accId} lacks 'repo' scope — sign out and sign in again.`
+          : isApp ? `No repositories found for @${accId} (check GitHub App installation & permissions).`
+          : `No repositories found for @${accId} (check repository access or organization OAuth app approval).`;
+      }
+    } catch (x) { gok.textContent = ""; fail(x); }
+  };
+  const drawGh = () => {
+    const gh = SX?.github || { accounts: [], client_id: "", host: "github.com", has_default: false };
+    if (!$("#sxghcid").value && gh.client_id) $("#sxghcid").value = gh.client_id;
+    if (gh.host && $("#sxghhost").value === "github.com" && gh.host !== "github.com") $("#sxghhost").value = gh.host;
+    if (!gh.client_id && !gh.has_default && !gh.accounts.length) $("#sxghcfg").hidden = false;
+    const gl = $("#sxghlist");
+    gl.hidden = !gh.accounts.length;
+    gl.replaceChildren(...gh.accounts.map((a) => {
+      const isApp = a.kind === "app";
+      const missingRepo = !isApp && !/(^|[\s,])repo([\s,]|$)/.test(a.scope || "");
+      return el("div", { class: "wst", role: "listitem" },
+        el("bdi", { title: `${a.login} (${a.host}) · ${isApp ? "GitHub App: the repositories it is installed on" : `OAuth App: every repository you may (scope: ${a.scope || "none"})`}` },
+          `@${a.login}${a.host !== "github.com" ? ` · ${a.host}` : ""} · ${isApp ? "GitHub App" : "OAuth App"}${a.has_refresh ? " · auto-refresh" : ""}${missingRepo ? " · no repo scope (re-sign in)" : ""}`),
+        el("button", { type: "button", title: `List repositories visible to @${a.login}`, onclick: () => loadGhRepos(a.id) }, mui("FolderOpen"), "Repos"),
+        el("button", { type: "button", title: `Make a new GitHub repository for @${a.login} and push a workspace folder to it`, onclick: () => openNewRepo(a) }, mui("Add"), "New repo"),
+        el("button", { type: "button", class: "del", title: `Sign out @${a.login}`, "aria-label": `Sign out @${a.login}`, onclick: async () => {
+          err.hidden = true; $("#sxghok").textContent = "";
+          try { const r = await api("api/github/logout", { account: a.id }); SX.github = r.github; $("#sxghpick").hidden = true; drawGh(); }
+          catch (x) { fail(x); }
+        } }, mui("Close")));
+    }));
+    const curAuth = sxauth.value;
+    sxauth.replaceChildren(
+      el("option", { value: "none" }, "Public"),
+      ...gh.accounts.map((a) => el("option", { value: `github:${a.id}` }, `Private: GitHub (@${a.login}${a.host !== "github.com" ? ` · ${a.host}` : ""} · ${a.kind === "app" ? "GitHub App" : "OAuth App"})`)),
+      el("option", { value: "ssh" }, "Private: this machine's SSH key (git@…)"),
+      el("option", { value: "token_file" }, "Private: a token pasted here"),
+      el("option", { value: "token_env" }, "Private: a token in an environment variable"),
+    );
+    if ([...sxauth.options].some((o) => o.value === curAuth)) sxauth.value = curAuth;
+    else if (gh.accounts.length && curAuth === "none") sxauth.value = `github:${gh.accounts[0].id}`;
+    drawAuth();
+  };
+  const ghSwitch = (r, i) => {   // a repository on one person's GitHub sign-in: which of their sign-ins (GitHub App / OAuth App) it uses
+    if (!r.github || typeof r.entry !== "object") return null;
+    const login = r.github.split("--")[0], same = (SX?.github?.accounts || []).filter((a) => a.id.split("--")[0] === login);
+    if (same.length < 2 && same.some((a) => a.id === r.github)) return null;
+    const sel = el("select", { "aria-label": `Sign-in used for ${r.repo}`, title: "Which sign-in this repository uses (Sync and Push)", onchange: () =>
+      post({ extensions: SX.extensions.map((x, k) => k === i ? { ...x.entry, github: sel.value } : x.entry) }) },
+      ...same.map((a) => el("option", { value: a.id }, `@${a.login} · ${a.kind === "app" ? "GitHub App" : "OAuth App"}`)),
+      ...(same.some((a) => a.id === r.github) ? [] : [el("option", { value: r.github }, `${r.github} (not signed in)`)]));
+    sel.value = r.github;
+    return sel;
+  };
+  const behind = (r) => {   // what the repository has and the clone not yet (the core's last check): Sync pulls it
+    const b = r.git?.behind || 0;
+    return b ? `${b} new commit${b > 1 ? "s" : ""} in the repository: Sync pulls ${b > 1 ? "them" : "it"}` : "";
+  };
+  const unpushed = (r) => {   // what is in the clone and not in the repository yet
+    const n = r.git?.changed?.length || 0, a = r.git?.ahead || 0;
+    return [a && `${a} commit${a > 1 ? "s" : ""} not pushed`, n && `${n} changed file${n > 1 ? "s" : ""}`].filter(Boolean).join(" · ");
+  };
+  const defaultCommitMessage = (r) => {
+    if (r.git?.commit_message) return r.git.commit_message;
+    const changed = r.git?.changed || [];
+    if (!changed.length) return "";
+    return changed.length <= 3 ? `Update ${changed.join(", ")}` : `Update ${changed.slice(0, 2).join(", ")} and ${changed.length - 2} more`;
+  };
+  const pushRepo = async (r) => {
+    const changed = r.git?.changed || [];
+    let message = "";
+    if (changed.length) {
+      const list = changed.slice(0, 15).join("\n") + (changed.length > 15 ? `\n… and ${changed.length - 15} more` : "");
+      message = prompt(`Commit these ${changed.length} file(s) and push them to\n${r.repo}?\n\n${list}\n\nCommit message:`, defaultCommitMessage(r));
+      if (message === null) return;
+      if (!message.trim()) return fail(new Error("a commit message is needed"));
+    } else if (!confirm(`Push ${r.git.ahead} commit(s) to\n${r.repo}?`)) return;
+    err.hidden = true;
+    try {
+      SX = await api("api/settings/push", { name: r.name, message });
+      drawSx();
+      $("#sxghok").className = ""; $("#sxghok").textContent = SX.pushed ? `Pushed ${SX.pushed} commit(s) to ${r.repo}.` : "Nothing to push.";
+    } catch (x) { fail(x); sxLoad(); }
+  };
+  const drawSx = () => {
+    drawGh();
+    const xl = $("#sxlist"); xl.className = "setlist"; xl.dataset.empty = "Nothing yet: only the workspace's own extensions/ and the core's spares are read.";
+    xl.replaceChildren(...SX.extensions.map((r, i) => el("div", { class: "setrow", role: "listitem" }, mui(r.repo ? "AccountTree" : "Folder"),
+      el("div", { class: "what" }, el("b", { title: r.repo || r.folder, class: "path" }, el("bdi", {}, r.repo || r.folder)),
+        r.repo ? el("small", { title: r.folder }, [r.writable ? "writable (workspace)" : "read-only (data)", r.branch && `branch ${r.branch}`, r.path && `folder ${r.path}`, AUTH[r.auth] + (r.github ? ` @${r.github}` : r.token ? ` ${r.token}` : r.token_env ? ` ${r.token_env}` : ""), r.folder].filter(Boolean).join(" · ")) : null,
+        r.message ? el("small", { class: "ng" }, r.message) : null,
+        unpushed(r) ? el("small", { class: "wait", title: (r.git.changed || []).join("\n") || null }, unpushed(r)) : null,
+        behind(r) ? el("small", { class: "news", title: r.checked?.at ? `Checked ${new Date(r.checked.at * 1000).toLocaleString()}` : null }, behind(r)) : null),
+      stateChip(r),
+      el("span", { class: "tools" },
+        ghSwitch(r, i),
+        r.repo && !r.entry?.folder ? el("button", { type: "button", role: "switch", class: "sxplace", "aria-checked": String(!!r.writable),   // the icon is the state now (as the core's 🔓/🔒), the tip says what a click does
+          title: r.writable ? "Writable now (unlocked): the clone is in the workspace's extensions/ ―― editable, apps open in Files, Push sends changes back.\nClick to make it read-only (the clone moves back to the core's data folder, hidden from Files and agents)."
+            : "Read-only now (locked): the clone is in the core's data folder (repos/), hidden from Files and agents.\nClick to make it writable (the clone moves into the workspace's extensions/).",
+          "aria-label": `Writable: ${r.repo}`,
+          onclick: async () => {
+            const to = !r.writable;
+            if (!confirm(to ? `Make ${r.repo} writable?\n\nIts clone moves to the workspace: extensions/${r.name}` : `Make ${r.repo} read-only?\n\nIts clone moves back to the core's data folder (repos/${r.name}).${(r.git?.changed || []).length || r.git?.ahead ? "\nChanges not pushed yet go with it." : ""}`)) return;
+            err.hidden = true;
+            try { SX = await api("api/settings/place", { name: r.name, writable: to }); drawSx(); refreshInfo().catch(() => {}); refreshTree().catch(() => {}); if (SX.extensions.some((x) => x.state === "syncing")) again = setTimeout(sxLoad, 1000); }
+            catch (x) { fail(x); }
+          } }, mui(r.writable ? "LockOpen" : "Lock")) : null,
+        unpushed(r) ? el("button", { type: "button", title: "Send what changed here to the repository (needs write access)", "aria-label": `Push ${r.repo}`, onclick: () => pushRepo(r) }, mui("Upload"), "Push") : null,
+        r.repo ? el("button", { type: "button", class: behind(r) ? "hot" : null, title: behind(r) || "Pull it now", "aria-label": `Sync ${r.repo}`, onclick: async () => { err.hidden = true; try { SX = await api("api/settings/sync", { name: r.name }); drawSx(); again = setTimeout(sxLoad, 800); } catch (x) { fail(x); } } }, mui("Sync")) : null,
+        el("button", { type: "button", class: "del", title: "Remove from the list", "aria-label": `Remove ${r.repo || r.folder}`, onclick: () => {
+          if (!confirm(`Stop reading the extensions of\n${r.repo || r.folder}?${r.repo ? (r.writable ? "\n\nIts clone stays in the workspace (extensions/)." : "\n\nIts clone stays in the core's data folder (repos/).") : ""}`)) return;
+          post({ extensions: SX.extensions.filter((_, k) => k !== i).map((x) => x.entry) });
+        } }, mui("Close"))))));
+    const al = $("#salist"); al.className = "setlist"; al.dataset.empty = "No agent found.";
+    al.replaceChildren(...SX.agents.map((a) => {
+      const box = el("div", { class: "sedit", hidden: "" }), ed = el("button", { type: "button", "aria-expanded": "false", title: "Its environment and its settings for Send ▾" }, mui("Settings"), a.variants.length ? `${a.variants.length}` : "");
+      ed.onclick = () => { box.hidden = !box.hidden; ed.setAttribute("aria-expanded", String(!box.hidden)); box.hidden ? opened.delete(a.id) : opened.add(a.id); if (!box.hidden && !box.firstChild) fillAgent(box, a); };
+      if (opened.has(a.id)) { box.hidden = false; ed.setAttribute("aria-expanded", "true"); fillAgent(box, a); }
+      return el("div", { class: "sagent", role: "listitem" },
+        el("div", { class: `setrow${a.off ? " off" : ""}` }, a.icon ? el("img", { class: "amark", src: a.icon, alt: "" }) : mui("SmartToy"),
+          el("div", { class: "what" }, el("b", {}, a.label), el("small", { title: a.folder }, [a.id, a.spare ? "spare copy from the core" : "", a.folder].filter(Boolean).join(" · ")),
+            a.disabled ? el("small", { class: "ng" }, a.disabled) : null),
+          el("span", { class: "tools" }, ed), sw(!a.off, `${a.label} on`, () => post({ agent: { id: a.id, off: !a.off } }))),
+        box);
+    }));
+    const pl = $("#splist"); pl.className = "setlist"; pl.dataset.empty = "No preview found.";
+    pl.replaceChildren(...SX.previews.map((p) => el("div", { class: `setrow${p.off ? " off" : ""}`, role: "listitem" }, mui("Visibility"),
+      el("div", { class: "what" }, el("b", {}, p.label), el("small", { title: p.folder }, [p.match.join(" "), p.id, p.spare ? "spare copy from the core" : ""].filter(Boolean).join(" · "))),
+      sw(!p.off, `${p.label} on`, () => post({ preview: { id: p.id, off: !p.off } })))));
+  };
+  const fillAgent = (box, a) => {   // its env for every task, the settings that come with it (read only) and this machine's own (editable)
+    const env = el("textarea", { rows: "2", spellcheck: "false", "aria-label": `Environment for every task of ${a.label}`, placeholder: "NAME=value (one per line)" }, envText(a.env));
+    const own = el("div", {}), res = el("span", { role: "status", class: "wshint" }, saved === a.id ? "Saved: its next task uses it." : "");
+    if (saved === a.id) saved = "";
+    const ownRow = (v = { id: "", label: "", env: {} }) => {
+      const row = el("div", { class: "svrow", "data-id": v.id },
+        el("input", { type: "text", value: v.label, placeholder: "Name in Send ▾ (e.g. Fast)", "aria-label": "Name of the setting", spellcheck: "false" }),
+        el("textarea", { rows: String(Math.max(2, Object.keys(v.env).length)), spellcheck: "false", placeholder: "MY_MODEL=…", "aria-label": "Its environment" }, envText(v.env)),
+        el("button", { type: "button", title: "Remove this setting", "aria-label": "Remove this setting", onclick: () => row.remove() }, mui("Close")));
+      own.append(row);
+      return row;
+    };
+    for (const v of a.variants.filter((v) => a.own.includes(v.id))) ownRow(v);
+    const fixed = a.variants.filter((v) => !a.own.includes(v.id)).map((v) => el("div", { class: "svrow fixed" }, el("b", { title: v.id }, v.label), el("code", {}, envText(v.env).replace(/\n/g, "  ") || "(no env)")));
+    box.append(el("label", {}, "Environment for every task"), env,
+      el("label", {}, "Settings picked under Send ▾"), ...(fixed.length ? [el("small", { class: "wshint" }, "Come with the agent:"), ...fixed] : []), own,
+      el("div", { class: "wsv" }, el("button", { type: "button", class: "lnk", onclick: () => ownRow().querySelector("input").focus() }, mui("Add", { class: "inl" }), "Add a setting"),
+        el("button", { type: "button", onclick: async () => {
+          let body;
+          try {
+            const taken = new Set(a.variants.filter((v) => !a.own.includes(v.id)).map((v) => v.id));
+            const vs = [...own.children].map((row) => {
+              const [name, text] = [row.querySelector("input").value.trim(), row.querySelector("textarea").value];
+              if (!name) throw new Error("each setting needs a name");
+              let id = row.dataset.id || slugOf(name); while (!row.dataset.id && taken.has(id)) id = `${id}-2`; taken.add(id);
+              return { id, label: name, env: envOf(text, name) };
+            });
+            body = { agent: { id: a.id, env: envOf(env.value, "Environment"), variants: vs } };
+          } catch (x) { return fail(x); }
+          saved = a.id; await post(body);
+        } }, "Save"), res));
+  };
+  sxauth.onchange = drawAuth; drawAuth();
+  $("#sxghcfgbtn").onclick = () => { $("#sxghcfg").hidden = !$("#sxghcfg").hidden; };
+  const stopGhFlow = (cancel) => {
+    clearTimeout(ghTimer); ghTimer = null;
+    if (cancel && ghFlow) api("api/github/cancel", { flow: ghFlow.flow }).catch(() => {});
+    ghFlow = null; $("#sxghflow").hidden = true; $("#sxghbtn").disabled = false;
+  };
+  const pollGh = async () => {
+    if (!ghFlow || !d.open) return;
+    try {
+      const r = await api("api/github/poll", { flow: ghFlow.flow });
+      if (r.status === "ok") {
+        stopGhFlow(false);
+        SX.github = r.github;
+        $("#sxghok").className = ""; $("#sxghok").textContent = `Signed in as @${r.account.login}.`;
+        drawGh();
+        sxauth.value = `github:${r.account.id}`; drawAuth();
+        loadGhRepos(r.account.id);
+        takeLinkAsk();   // an app's Push / Pull waited for this sign-in
+        return;
+      }
+      if (r.status === "error") { stopGhFlow(false); fail(new Error(r.error || "GitHub sign-in failed")); return; }
+      const ms = Math.max(2, +(r.interval || ghFlow.interval || 5)) * 1000;
+      $("#sxghstat").textContent = r.status === "slow_down" ? `Waiting for authorization (slowing down)…` : `Waiting for authorization on GitHub…`;
+      ghTimer = setTimeout(pollGh, ms);
+    } catch (x) { stopGhFlow(false); fail(x); }
+  };
+  $("#sxghbtn").onclick = async () => {
+    err.hidden = true; $("#sxghok").textContent = ""; stopGhFlow(true);
+    $("#sxghbtn").disabled = true;
+    try {
+      const r = await api("api/github/start", { client_id: $("#sxghcid").value.trim(), host: $("#sxghhost").value.trim(), scope: $("#sxghmode").value });
+      ghFlow = r;
+      $("#sxghcode").textContent = r.user_code;
+      $("#sxghuri").href = r.verification_uri; $("#sxghuri").textContent = r.verification_uri.replace(/^https?:\/\//, "");
+      $("#sxghstat").textContent = "Waiting for authorization on GitHub…";
+      $("#sxghflow").hidden = false;
+      ghTimer = setTimeout(pollGh, Math.max(2, +r.interval || 5) * 1000);
+    } catch (x) {
+      $("#sxghbtn").disabled = false;
+      if (/Client ID/i.test(x.message)) $("#sxghcfg").hidden = false;
+      fail(x);
+    }
+  };
+  $("#sxghcopy").onclick = async () => {
+    if (!ghFlow) return;
+    try { await navigator.clipboard.writeText(ghFlow.user_code); $("#sxghstat").textContent = `Copied ${ghFlow.user_code} — paste it in the GitHub tab…`; } catch {}
+    window.open(ghFlow.verification_uri, "_blank", "noopener");
+  };
+  $("#sxghcancel").onclick = () => stopGhFlow(true);
+  const HINT_NEW = "GitHub makes the repository, it is listed as writable (workspace extensions/<owner>-<name>), and the folder is copied in (at the folder in the repository, or its top) and pushed; the folder stays linked (⬇ ▾ Push / Pull) unless moved. Files that look like secrets (.env, credentials*.json, keys) stop the push. A GitHub App sign-in needs Administration (write) and All repositories; an OAuth App sign-in needs the repo scope.";
+  const HINT_OLD = "A folder that is a clone of that repository already is listed where it is (nothing copied). Any other folder (a clone of its own too: its .git stays out) is copied into the repository ―― one in the list, or cloned now into extensions/<owner>-<repo> ―― at the folder in the repository, and pushed. The folder stays where it is and stays linked: its ⬇ ▾ Push copies it again, Pull brings back what changed. Its .gitignore, venvs and past data (aether.json history) stay out; files that look like secrets stop the push.";
+  const drawNewMode = () => {
+    const old = $("#sxnewmode").value === "existing";
+    $("#sxnewnew").hidden = old; $("#sxnewold").hidden = !old;
+    $("#sxnewgo").textContent = old ? "Link & push" : "Create & push";
+    $("#sxnewhint").textContent = old ? HINT_OLD : HINT_NEW;
+  };
+  $("#sxnewmode").onchange = drawNewMode;
+  const openNewRepo = (a, ask = {}) => {   // a: the sign-in (null: the first); ask: {source, url} from an app's Push / Pull
+    const accs = SX?.github?.accounts || [];
+    $("#sxnewacc").replaceChildren(...accs.map((x) => el("option", { value: x.id }, `@${x.login} · ${x.kind === "app" ? "GitHub App" : "OAuth App"}`)),
+      el("option", { value: "" }, "No sign-in (SSH key / public)"));
+    $("#sxnewacc").value = a ? a.id : (accs.find((x) => x.kind !== "app") || accs[0] || { id: "" }).id;   // an OAuth App's sign-in may make repositories
+    $("#sxnew").hidden = false; $("#sxnewok").textContent = ""; $("#sxnewok").className = "";
+    const me = accs.find((x) => x.id === $("#sxnewacc").value);
+    $("#sxnewowner").placeholder = me ? `${me.login} (or an organization)` : "owner";
+    if (ask.source !== undefined) { $("#sxnewsrc").value = ask.source; $("#sxnewsrc").oninput(); }
+    const cands = ask.candidates || (SX?.extensions || []).filter((x) => x.repo && !x.entry?.folder).map((x) => ({ repo: x.repo, github: x.github, empty: false }));
+    $("#sxnewurls").replaceChildren(...cands.map((c) => el("option", { value: c.repo }, c.empty ? "empty ―― a good place" : "in the list")));
+    const pick = !ask.url && ask.source !== undefined ? cands.find((c) => c.empty) : null;   // a listed repository with nothing in it yet: where the folder most likely goes
+    const url = ask.url || (pick ? pick.repo : "");
+    $("#sxnewmode").value = url ? "existing" : "new"; $("#sxnewurl").value = url;
+    if (pick && pick.github && accs.some((x) => x.id === pick.github)) $("#sxnewacc").value = pick.github;
+    const base = (ask.source || "").replace(/\/+$/, "").split("/").pop() || "";
+    $("#sxnewsub").value = url && !ask.url ? base : "";   // into a listed repository: its own folder there; a new one or its own clone: the top
+    if (!url && ask.source !== undefined && $("#sxnewacc").value) {   // nothing listed fits: the sign-in's repositories on GitHub, an empty one picked
+      const acc = $("#sxnewacc").value;
+      api(`api/github/repos?account=${encodeURIComponent(acc)}`).then((r) => {
+        const repos = r.repos || [], known = new Set(cands.map((c) => c.repo));
+        $("#sxnewurls").append(...repos.filter((x) => !known.has(x.clone_url)).map((x) => el("option", { value: x.clone_url }, `${x.full_name}${x.empty ? " ―― empty" : ""}`)));
+        const e = repos.find((x) => x.empty && x.full_name.split("/").pop().toLowerCase() === base.toLowerCase()) || repos.find((x) => x.empty);
+        if (e && $("#sxnewmode").value === "new" && !$("#sxnewurl").value && $("#sxnewacc").value === acc) {
+          $("#sxnewmode").value = "existing"; $("#sxnewurl").value = e.clone_url; $("#sxnewsub").value = base; drawNewMode();
+          $("#sxnewok").className = ""; $("#sxnewok").textContent = `${e.full_name} is empty on GitHub: picked for ${base} (change it if not)`;
+        }
+      }).catch(() => {});
+    }
+    drawNewMode();
+    $("#sxnew").scrollIntoView({ block: "nearest" });
+    (ask.url ? $("#sxnewgo") : $("#sxnewname")).focus();
+  };
+  const takeLinkAsk = () => {   // an app's Push / Pull opened ⚙ for a folder with no repository: the form, or the GitHub sign-in first
+    if (!LINK_ASK || !d.open) return;
+    const accs = SX?.github?.accounts || [];
+    if (!accs.length && !/^(git@|ssh:\/\/)/.test(LINK_ASK.url)) {
+      const gok = $("#sxghok"); gok.className = "ng"; gok.textContent = `Sign in to GitHub first: then ${LINK_ASK.source} gets its repository here.`;
+      $("#sxghbtn").scrollIntoView({ block: "nearest" }); $("#sxghbtn").focus();
+      return;   // kept: the sign-in's end opens the form
+    }
+    const ask = LINK_ASK; LINK_ASK = null; openNewRepo(null, ask);
+  };
+  $("#sxnewcancel").onclick = () => { $("#sxnew").hidden = true; };
+  $("#sxnewsrc").oninput = () => {   // the folder's own name is a good name for its repository
+    const n = $("#sxnewname"), base = $("#sxnewsrc").value.trim().replace(/\/+$/, "").split("/").pop() || "";
+    if (!n.value || n.dataset.auto === n.value) { n.value = n.dataset.auto = base.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, ""); }
+  };
+  $("#sxnewgo").onclick = async () => {
+    const ok = $("#sxnewok"), go = $("#sxnewgo"), old = $("#sxnewmode").value === "existing";
+    const name = $("#sxnewname").value.trim(), url = $("#sxnewurl").value.trim(), source = $("#sxnewsrc").value.trim().replace(/^\/+|\/+$/g, "");
+    const account = $("#sxnewacc").value, owner = $("#sxnewowner").value.trim(), move = $("#sxnewmove").checked;
+    const me = (SX?.github?.accounts || []).find((x) => x.id === account);
+    if (old && !url) { ok.className = "ng"; ok.textContent = "Give the repository's URL"; return $("#sxnewurl").focus(); }
+    if (!old && !me) { ok.className = "ng"; ok.textContent = "A new repository needs a GitHub sign-in"; return $("#sxnewacc").focus(); }
+    if (!old && !/^[A-Za-z0-9._-]{1,100}$/.test(name)) { ok.className = "ng"; ok.textContent = "Name: letters, digits, . _ -"; return $("#sxnewname").focus(); }
+    const where = old ? url : `${owner || me.login}/${name}`;
+    const into = $("#sxnewsub").value.trim() ? ` into ${$("#sxnewsub").value.trim().replace(/^\/+|\/+$/g, "")}/` : " at its top";
+    const ask = old ? `Link ${where}${source ? ` with ${source} (a clone of it stays where it is; any other folder is copied${into} and pushed${move ? ", then removed" : ", and stays linked: its ⬇ ▾ Push / Pull copy again"})` : ""}?`
+      : `Create ${$("#sxnewpriv").checked ? "private" : "PUBLIC"} repository ${where} on GitHub${source ? ` and push ${source}${move ? " (then remove the original folder)" : ""}` : ""}?`;
+    if (!confirm(ask)) return;
+    err.hidden = true; ok.className = ""; ok.textContent = old ? "Linking…" : "Creating…"; go.disabled = true;
+    try {
+      const sub = $("#sxnewsub").value.trim().replace(/^\/+|\/+$/g, "");
+      const body = old ? { account, url, source, move, sub, message: $("#sxnewmsg").value.trim() }
+        : { account, name, owner, private: $("#sxnewpriv").checked, source, move, sub, message: $("#sxnewmsg").value.trim() };
+      const r = await api("api/settings/create", body);
+      SX = r; drawSx(); refreshInfo().catch(() => {}); refreshTree().catch(() => {});
+      ok.textContent = `${r.created ? `Created ${r.created}` : `Linked ${r.linked}`}${r.in_place ? " · where it is (Push / Pull from the app's ▾)" : r.pushed ? ` · pushed ${r.committed} file(s)` : source ? "" : " (put files in, then Push)"}${r.moved ? " · original moved" : ""}`;
+      for (const id of ["#sxnewname", "#sxnewsrc", "#sxnewmsg", "#sxnewurl", "#sxnewsub"]) $(id).value = "";
+      $("#sxnewmove").checked = false;
+    } catch (x) { ok.textContent = ""; fail(x); sxLoad(); }
+    finally { go.disabled = false; }
+  };
+  $("#sxghuse").onclick = () => {
+    const opt = $("#sxghrepo").selectedOptions[0]; if (!opt) return;
+    $("#sxurl").value = opt.value;
+    if (opt.dataset.acc) { sxauth.value = `github:${opt.dataset.acc}`; drawAuth(); }
+    $("#sxurl").focus();
+  };
+  $("#sxurl").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#sxadd").click(); } };
+  $("#sxadd").onclick = async () => {
+    const url = $("#sxurl").value.trim(), sxok = $("#sxok"); sxok.textContent = ""; sxok.className = ""; err.hidden = true;
+    if (!url || !SX) return $("#sxurl").focus();
+    const repo = /^(https?:\/\/|git@|ssh:\/\/|git:\/\/)/.test(url) || url.endsWith(".git");
+    let entry = url;
+    if (repo) {
+      const e = { repo: url, branch: $("#sxbranch").value.trim(), path: $("#sxpath").value.trim() };
+      if ($("#sxplace").value === "workspace") e.writable = true;
+      try {
+        if (sxauth.value.startsWith("github:")) e.github = sxauth.value.slice(7);
+        if (sxauth.value === "token_file") {   // the token goes to the core's keys/ first; settings.json names it
+          const tok = $("#sxtoken").value.trim(); if (!tok) throw new Error("paste the token first");
+          const r = await fetch(`api/settings/token?name=${encodeURIComponent(slugOf(url.replace(/\.git$/, "").split(/[/:]/).slice(-2).join("-")))}`, { method: "POST", headers: { "Content-Type": "text/plain", "X-Aether": "1" }, body: tok });
+          const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.statusText);
+          e.token_file = j.token_saved;
+        }
+        if (sxauth.value === "token_env") e.token_env = $("#sxenv").value.trim() || "GITHUB_TOKEN";
+      } catch (x) { return fail(x); }
+      for (const k of Object.keys(e)) if (!e[k]) delete e[k];
+      entry = Object.keys(e).length === 1 ? url : e;   // nothing but the URL: kept as a plain string
+    }
+    await post({ extensions: [...SX.extensions.map((x) => x.entry), entry] }, () => {
+      for (const id of ["#sxurl", "#sxbranch", "#sxpath", "#sxtoken"]) $(id).value = "";
+      sxok.textContent = repo ? "Added: cloning it now…" : "Added.";
+    });
+  };
+  $("#sxsync").onclick = async () => { err.hidden = true; try { SX = await api("api/settings/sync", {}); drawSx(); again = setTimeout(sxLoad, 800); } catch (x) { fail(x); } };
+
+  // ---- Core & updates (PyPI or pip install git+<repo>) ----
+  let CORE = null, coreTimer = null, restartBoot = null, coreBusy = false;
+  const KIND = {
+    pypi: "PyPI package (pip)",
+    git: "Git repository via pip",
+    source: "Git clone (local source)",
+    editable: "Editable install (pip -e)",
+    local: "Local folder install (pip)",
+    archive: "Archive URL (pip)",
+  };
+  const syncPollBadges = async () => {
+    try { const p = await api("api/poll"); drawUpdates(p.updates || 0, p.ext_updates ?? (p.updates || 0), p.core_update || null, p.ext_outgoing || 0); } catch {}
+  };
+  const waitRestart = async (oldBoot) => {
+    clearTimeout(coreTimer);
+    let sawDown = false;
+    for (let i = 0; i < 90; i++) {
+      if (!d.open) return;
+      await new Promise((r) => setTimeout(r, 700));
+      try {
+        const st = await api("api/settings/core");
+        if ((oldBoot && st.boot && st.boot !== oldBoot) || sawDown) return location.reload();
+      } catch {
+        sawDown = true;
+      }
+    }
+    $("#coreok").className = "ng";
+    $("#coreok").textContent = "Restart timed out — reload the page manually.";
+    $("#corechk").disabled = false;
+  };
+  const drawCore = () => {
+    if (!CORE) return;
+    const inst = CORE.install || {}, news = CORE.news || {}, upd = CORE.update || {};
+    const busyUpd = upd.state === "updating" || upd.state === "restarting" || coreBusy;
+    const title = KIND[inst.kind] || inst.kind || "Unknown";
+    const meta = [
+      `v${inst.version || INFO.version}`,
+      inst.branch ? `branch ${inst.branch}` : inst.ref ? `ref ${inst.ref}` : "",
+      inst.commit ? `commit ${inst.commit.slice(0, 7)}` : "",
+      inst.url || "",
+    ].filter(Boolean).join(" · ");
+    let statusChip = null;
+    if (busyUpd) statusChip = el("span", { class: "sstate wait" }, mui("Sync"), upd.state === "restarting" ? "Restarting…" : "Updating…");
+    else if (upd.state === "failed" || news.error) statusChip = el("span", { class: "sstate ng" }, mui("Error"), "Error");
+    else if (news.available) statusChip = el("span", { class: "sstate wait" }, mui("Autorenew"), "Update available");
+    else if (news.at && inst.can_check) statusChip = el("span", { class: "sstate", title: `Checked ${new Date(news.at * 1000).toLocaleString()}` }, mui("CheckCircle"), "Up to date");   // a git clone is not checked here: no "Up to date" it did not ask
+    const newsLine = news.available
+      ? (inst.kind === "git"
+        ? `${news.behind > 1 ? `${news.behind} new commits` : "New commit"} in repository (${(inst.commit || "").slice(0, 7) || "?"} → ${(news.remote_commit || "").slice(0, 7)})`
+        : `New version available: v${news.latest_version} (current v${inst.version || INFO.version})`)
+      : (news.at && !news.error && inst.can_check ? `Up to date (checked ${new Date(news.at * 1000).toLocaleTimeString()})` : "");
+    const commitLines = (news.commits || []).map((c) => el("small", {}, `${c.sha} ${c.message}`));
+    $("#coreinfo").replaceChildren(el("div", { class: "setrow", role: "listitem" },
+      mui(inst.kind === "git" ? "AccountTree" : "Autorenew"),
+      el("div", { class: "what" },
+        el("b", { title: inst.url || title }, title),
+        el("small", { title: meta }, meta),
+        newsLine ? el("small", { class: news.available ? "news" : null }, newsLine) : null,
+        ...commitLines,
+        news.error ? el("small", { class: "ng" }, news.error) : null,
+        CORE.code_changed ? el("small", { class: "wait say" }, "The code on disk changed after this AetherRSI started (pip install or git pull in a terminal): restart it to run the new code.") : null,
+        upd.state === "failed" && upd.message ? el("small", { class: "ng" }, upd.message) : null),
+      statusChip));
+    const chk = $("#corechk"), btn = $("#coreupd"), okEl = $("#coreok"), logEl = $("#corelog"), hint = $("#corehint");
+    chk.hidden = !inst.can_check;
+    chk.disabled = busyUpd;
+    const rs = $("#corerestart");
+    rs.hidden = !CORE.code_changed || !CORE.can_restart;
+    rs.disabled = busyUpd;
+    rs.className = CORE.code_changed ? "hot" : "";
+    rs.title = "Run the code on disk; running agent jobs are kept alive";
+    rs.replaceChildren(mui("RestartAlt"), upd.state === "restarting" ? " Restarting…" : " Restart");
+    btn.hidden = !inst.updatable;
+    btn.disabled = busyUpd;
+    btn.className = news.available ? "hot" : "";
+    btn.replaceChildren(mui("Download"), busyUpd ? (upd.state === "restarting" ? " Restarting…" : " Updating…")
+      : (CORE.can_restart ? " Update & restart" : " Update with pip"));
+    if (upd.state === "updating" || upd.state === "restarting") { okEl.className = ""; okEl.textContent = upd.message || ""; }
+    else if (upd.state === "restarted") { okEl.className = ""; okEl.textContent = upd.message || "Updated."; }
+    else if (upd.state === "failed") { okEl.className = "ng"; okEl.textContent = upd.message || "Update failed."; }
+    logEl.hidden = !upd.log;
+    if (upd.log) logEl.textContent = upd.log;
+    hint.textContent = !inst.can_check ? (inst.reason ? `${inst.reason}.` : "")
+      : !inst.pip_available ? "pip is not installed in this Python environment. Upgrade using the tool that installed it (for example: uv tool upgrade aether-rsi or pipx upgrade aether-rsi)."
+      : inst.kind === "git" ? "Runs pip install --upgrade --force-reinstall from the installed Git repository and restarts AetherRSI cleanly while keeping running agent jobs alive."
+      : "Runs pip install --upgrade aether-rsi and restarts AetherRSI cleanly while keeping running agent jobs alive.";
+  };
+  const coreLoad = async () => {
+    clearTimeout(coreTimer);
+    try {
+      try { CORE = await api("api/settings/core"); }
+      catch (x) {
+        if (x.message !== "not found") throw x;   // a process older than its page: pip install / git pull in a terminal while it ran
+        ["#corechk", "#coreupd", "#corerestart"].forEach((s) => { $(s).hidden = true; });
+        $("#corehint").textContent = "";
+        $("#coreinfo").replaceChildren(el("div", { class: "setrow", role: "listitem" }, mui("RestartAlt"),
+          el("div", { class: "what" }, el("b", {}, "Restart AetherRSI"),
+            el("small", { class: "wait say" }, "This AetherRSI process is older than its page: it was updated on disk (pip install or git pull in a terminal) while it ran. Stop it and start it again to use the new version."))));
+        return;
+      }
+      drawCore();
+      const st = CORE.update?.state;
+      if (st === "updating") coreTimer = setTimeout(coreLoad, 800);
+      else if (st === "restarting") waitRestart(restartBoot || CORE.boot);
+    } catch (x) { fail(x); }
+  };
+  $("#corechk").onclick = async () => {
+    err.hidden = true; $("#coreok").className = ""; $("#coreok").textContent = "Checking…";
+    $("#corechk").disabled = true;
+    try {
+      CORE = await api("api/settings/core/check", {});
+      drawCore();
+      $("#coreok").textContent = CORE.news?.error ? "" : (CORE.news?.available ? "Update available." : "Up to date.");
+      await syncPollBadges();
+    } catch (x) { $("#coreok").textContent = ""; fail(x); }
+    finally { $("#corechk").disabled = false; }
+  };
+  $("#coreupd").onclick = async () => {
+    if (!CORE) return;
+    const inst = CORE.install || {};
+    const what = inst.kind === "git" ? (inst.url || "the installed Git repository") : (inst.package || "aether-rsi");
+    if (!confirm(`Update AetherRSI from\n${what}\nusing pip${CORE.can_restart ? " and restart the core" : ""}?`)) return;
+    err.hidden = true; $("#coreok").className = ""; $("#coreok").textContent = "Starting pip update…";
+    restartBoot = CORE.boot;
+    try {
+      CORE = await api("api/settings/core/update", {});
+      drawCore();
+      if (CORE.update?.state === "updating") coreTimer = setTimeout(coreLoad, 800);
+      else if (CORE.update?.state === "restarting") waitRestart(restartBoot);
+    } catch (x) { $("#coreok").textContent = ""; fail(x); }
+  };
+  const coreAct = async (label, call) => {   // Restart: one at a time, the answer in #coreok
+    err.hidden = true; $("#coreok").className = ""; $("#coreok").textContent = label;
+    coreBusy = true; drawCore();
+    restartBoot = CORE.boot;
+    try { CORE = await call(); }
+    catch (x) { $("#coreok").textContent = ""; fail(x); coreBusy = false; return coreLoad().then(syncPollBadges); }
+    coreBusy = false; drawCore(); await syncPollBadges();
+    return CORE;
+  };
+  $("#corerestart").onclick = async () => {
+    if (!confirm("Restart AetherRSI to run the code on disk?\nRunning agent jobs are kept alive.")) return;
+    const r = await coreAct("Restarting…", () => api("api/settings/core/restart", {}));
+    if (r?.update?.state === "restarting") waitRestart(restartBoot);
+  };
+  d.addEventListener("close", () => { clearTimeout(again); clearTimeout(coreTimer); stopGhFlow(true); }, { once: true });
+
+  d.showModal();
+  drawUpdates(UPDATES, EXT_UPDATES, CORE_UPDATE, EXT_OUT);
+  showPane(required ? "ws" : pane);
+  if (!$("#wsform").hidden && !inp.disabled) { inp.focus(); inp.select(); }
+}
+function drawTitle() {   // config title, or a hint to set it (the tab then keeps the core's name); the core's name stays faint beside the version
+  $("#title").textContent = INFO.title || "Your project name"; document.title = INFO.title || "AetherRSI";
 }
 function iconizeStatic(root = document.body) {   // index.html's own words: a head emoji → its icon (once, before anything is drawn into it)
   const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: (t) => (t.parentElement.closest("textarea, script, style") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) }), ts = [];
@@ -1674,19 +3646,57 @@ function iconizeStatic(root = document.body) {   // index.html's own words: a he
 async function start() {
   iconizeStatic();
   INFO = await api("api/info");
-  $("#ver").textContent = `v${INFO.version}`;
-  $("#ver").title = `AetherRSI ${INFO.version} · protocol ${INFO.protocol} · ${INFO.locked ? "core locked" : "core unlocked"} (${INFO.lock_reason})`;   // the lock is one hover away
-  $("#fws").title = INFO.workspace_fixed ? `${INFO.workspace_path} (given at start with --workspace)` : `Change the workspace folder (now ${INFO.workspace_path || "not set"})`;
-  $("#fws").disabled = INFO.workspace_fixed;
-  $("#fws").onclick = () => wsDialog(false);
+  drawTitle();
+  $("#ver").textContent = `AetherRSI v${INFO.version}`;
+  $("#ver").title = `AetherRSI ${INFO.version} · protocol ${INFO.protocol} · ${INFO.locked ? "core locked" : "core unlocked"} (${INFO.lock_reason}) · click: the public repository on GitHub`;   // the lock is one hover away
+  $("#verup").onclick = () => wsDialog(false, "core");
+  $("#fws").title = `Settings: the workspace folder (${INFO.workspace_fixed ? `${INFO.workspace_path}, given at start with --workspace` : `now ${INFO.workspace_path || "not set"}`}), model access, extensions, agents, previews`;
+  $("#fws").onclick = () => wsDialog(false, LS.aetherSetPane || "ws");
   if (!INFO.workspace) return wsDialog(true);   // nothing else works without a folder (the API answers 409)
-  if (INFO.errors.length) { $("#warn").hidden = false; $("#warn").replaceChildren(...lead(`⚠ ${INFO.errors.length} extension(s) skipped`)); $("#warn").title = INFO.errors.join("\n"); }
-  $("#phead").insertBefore($("#fbar"), $("#panel-full"));
+  drawWarn();
+  $("#phead").insertBefore($("#fbar"), $("#pctrls") || $("#panel-full"));
   panelControls(); splitControls(); composerEvents(); tasksEvents(); filesEvents();
-  window.addEventListener("hashchange", () => { const id = decodeURIComponent((location.hash.match(/task=([^&]+)/) || [])[1] || ""); if (id !== ((DEST && DEST.id) || "")) linked(id); });
+  const deep = openDeepArg();   // DeepLink: #open=<file, dir, or app#hash> opens it in 📂 Files (and forwards #hash to the app)
+  if (deep) { CUR = { kind: "deep", path: deep.path, hash: deep.hash }; LS.aetherCur = JSON.stringify(CUR); if (LS.aetherPane === "closed") setPane("open"); }
+  window.addEventListener("hashchange", async () => {
+    const d = openDeepArg(), id = hashArg("task"), m = hashArg("msg");
+    if (d && (CUR?.path !== d.path || (d.hash && CUR?.hash !== d.hash))) { if (LS.aetherPane === "closed") setPane("open"); await linkOpen(d.path, d.hash, true).catch(() => {}); }
+    if (id !== ((DEST && DEST.id) || "")) await linked(id);
+    prefill(m);
+  });
   setTab(); drawTasks();
-  await linked(decodeURIComponent((location.hash.match(/task=([^&]+)/) || [])[1] || ""));
+  const msg = hashArg("msg");   // read before linked(): setDest() rewrites the hash
+  const p0 = api("api/poll").catch(() => null);
+  await linked(hashArg("task")); prefill(msg);
+  const s0 = await p0;
+  if (s0 && typeof s0.rev === "number" && REV < 0) REV = s0.rev;
   setInterval(poll, POLL);
+}
+function decodeHashVal(s) {
+  return s.replace(/%[0-7][0-9A-F]|%[CD][0-9A-F]%[89AB][0-9A-F]|%E[0-9A-F](?:%[89AB][0-9A-F]){2}|%F[0-7](?:%[89AB][0-9A-F]){3}/gi, (c) => { try { return decodeURIComponent(c); } catch { return c; } });   // one UTF-8 character at a time: a broken one stays, the ones around it still decode
+}
+function openDeepArg() {
+  const h = location.hash, m = h.match(/[#&]open=/); if (!m) return null;
+  let rest = h.slice(m.index + m[0].length);
+  const msgM = rest.match(/&msg=/); if (msgM) rest = rest.slice(0, msgM.index);
+  const i = rest.indexOf("#");
+  if (i >= 0) return { path: decodeHashVal(rest.slice(0, i)), hash: rest.slice(i + 1) };
+  const amp = rest.indexOf("&");
+  return { path: decodeHashVal(amp >= 0 ? rest.slice(0, amp) : rest), hash: "" };
+}
+function hashArg(k) {   // msg= is the last one and takes the rest, so an LLM writing the link only has to escape newline, space, % and ( ): a raw & # or kana stays as it is, a stray % is kept
+  const om = location.hash.match(/[#&]open=[^&]*/), si = om ? om[0].indexOf("#", 1) : -1;
+  const h = si >= 0 ? location.hash.slice(0, om.index + si) : location.hash;
+  const m = h.match(new RegExp(`[#&]${k}=`)); if (!m) return "";
+  const rest = h.slice(m.index + m[0].length), raw = k === "msg" ? rest : rest.split("&")[0];
+  return decodeHashVal(raw);
+}
+function prefill(text) {   // DeepLink: #msg=<text> lands in ③ unsent; a draft already there is kept above it. The URL drops it so a reload does not add it again
+  if (/[#&]msg=/.test(location.hash)) history.replaceState(null, "", DEST ? `#task=${encodeURIComponent(DEST.id)}` : location.pathname + location.search);
+  if (!text) return;
+  const ta = $("#say"), v = ta.value.trimEnd();
+  ta.value = LS.aetherDraft = v && v !== text ? `${v}\n${text}` : text;
+  growSay(); focusSay(); ta.selectionStart = ta.selectionEnd = ta.value.length;
 }
 async function linked(id) {   // DeepLink: #task=<id>
   const t = id ? (await api("api/tasks?all=1")).find((x) => x.id === id) : null;
@@ -1697,7 +3707,7 @@ async function linked(id) {   // DeepLink: #task=<id>
 // A pinch zoom shrinks the visual viewport too; that is the person looking closer, not less room, so it is left alone
 function fitViewport() {
   const vv = window.visualViewport;
-  if (!vv || vv.scale > 1.01) return;
+  if (!vv || vv.scale > 1.01 || COMPOSING) return;   // mid-composition the candidate bar resizes the keyboard: fitted at compositionend instead
   document.documentElement.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
   if (vv.offsetTop > 0 || window.scrollY > 0) window.scrollTo(0, 0);
 }

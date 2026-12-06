@@ -14,7 +14,7 @@ from conformance.test_clean import HOME
 
 DIST = os.environ.get("AETHER_DIST")
 NEEDED = ("aether/sample_project/apps/hello-app/aether.json", "aether/sample_project/extensions/agent/echo-agent/aether.json",
-          "aether/fallback/agent/claude-code/aether.json", "aether/fallback/preview/text-preview/aether.json", "aether/static/")
+          "aether/fallback/agent/claude-code/aether.json", "aether/fallback/agent/gemini/aether.json", "aether/fallback/preview/text-preview/aether.json", "aether/static/")
 NEVER = re.compile(r"(^|/)(settings\.json|\.env|[^/]*\.db|__pycache__|[^/]*\.pyc|\.DS_Store|credentials[^/]*\.json)(/|$)")
 
 

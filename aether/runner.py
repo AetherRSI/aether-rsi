@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from . import PROTOCOL
+from .store import clean_actions
 
 
 QUOTED = "\n\n---\nQuoted:\n"
@@ -87,6 +88,15 @@ def again(write, *a, tries: int = 5, **kw):
             time.sleep(1 + i)
 
 
+def warn(msg: str):
+    """A line for the log that may not raise: on a full disk the write itself fails, and a thread that only meant to report an
+    error would die of the report (the queue's loop did, 2026-11-05)."""
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def command(agent: dict) -> list:
     return [a.replace("{dir}", agent["dir"]).replace("{python}", sys.executable) for a in agent["command"]]
 
@@ -95,11 +105,14 @@ class Runner:
     def __init__(self, store, agents, workspace: Path, protect, logs: Path):
         self.store, self.agents, self.ws, self.protect, self.logs = store, agents, workspace, [str(p) for p in protect], logs
         self.env = dict   # () -> extra env for agent processes (settings.json vertex / env); the core sets it
+        self.job_env = lambda agent, variant: {}   # the agent's own env and its variant's (settings.json agents, manifest variants); the core sets it
+        self.title = lambda task, title: None   # an agent's {"title"} line: the core names the task (unless the person renamed it)
         self.after = lambda jid: None   # a job settled (whatever its end): the core draws the files it quoted ahead (render.py)
         self.wake = threading.Event()
         self.starting = set()   # jobs handed to a thread, until that thread ends
         self.launching = set()   # jobs between the pick and their agent process being live (a swap waits for these)
         self.hold = False   # no new job starts (--reload, for the moment of a swap); queued ones stay queued
+        self.paused = lambda: False   # 🔒 settings.json hold: no new job starts while it is held either (the core sets it)
         self.handing = False   # a swap is taking the live jobs over: readers stop where they are
         self.live = {}   # job id -> handle (see _handle)
         self.stopping = set()
@@ -121,17 +134,26 @@ class Runner:
         threading.Thread(target=self.loop, daemon=True).start()
 
     def loop(self):
+        # Nothing may end this thread: it is the only one that starts queued jobs, and the screen keeps working without it, so its
+        # death looks like every new task "waiting for this session's running task" with nothing running (2026-11-05). A full disk
+        # made the store raise "disk I/O error", then the print of that error raised too (the log could not be written) and took the
+        # thread down silently ―― hence the guard around the whole round, and a warning that may itself fail.
         while True:
             try:
-                ready = self.store.ready() if self.ws and not self.hold else []   # no workspace yet: queued jobs wait for one
-            except Exception as e:  # noqa: BLE001 ―― a locked store must not end the loop: nothing queued would ever start again
-                print(f"[queue] could not read the queue, trying again: {e!r}", file=sys.stderr, flush=True)
-                ready = []
-            for job in ready:
-                if job["id"] not in self.starting:
-                    self.starting.add(job["id"])
-                    self.launching.add(job["id"])
-                    threading.Thread(target=self.safe_run, args=(job,), daemon=True).start()
+                ready = self.store.ready() if self.ws and not self.hold and not self.paused() else []   # no workspace yet: queued jobs wait for one
+                for job in ready:
+                    if job["id"] not in self.starting:
+                        self.starting.add(job["id"])
+                        self.launching.add(job["id"])
+                        try:
+                            threading.Thread(target=self.safe_run, args=(job,), daemon=True).start()
+                        except Exception:  # noqa: BLE001 ―― no thread: leave it queued, the next round tries again
+                            self.starting.discard(job["id"])
+                            self.launching.discard(job["id"])
+                            raise
+            except Exception as e:  # noqa: BLE001 ―― a locked or failing store must not end the loop: nothing queued would ever start again
+                warn(f"[queue] could not start the queue's jobs, trying again: {e!r}")
+                time.sleep(1)   # a store that keeps failing should not spin
             self.wake.wait(0.5)   # a send wakes it; the timeout notices a session that a finished job freed
             self.wake.clear()
 
@@ -167,18 +189,21 @@ class Runner:
         session = self.store.session(job["task"], a["id"])
         start = {"type": "start", "aether": PROTOCOL, "prompt": told(job["prompt"], self.ws, session), "session": session,
                  "cwd": str(self.ws), "protect": self.protect}
+        if job.get("variant"):
+            start["variant"] = job["variant"]
         if a.get("audio") and jid in self.voiced:
             start["audio"] = True
         self.voiced.discard(jid)
         self.logs.mkdir(parents=True, exist_ok=True)
-        extra, tok = ({"AETHER_URL": self.api.rstrip("/")} if self.api else {}), None   # the core's URL: a folder's scripts reach the core here, whatever port it runs on
+        extra, tok = ({"AETHER_URL": self.api.rstrip("/")} if self.api else {}), None
+        extra |= {"AETHER_JOB": jid, "AETHER_TASK": job["task"]}   # which job this is (an agent reads its own rating back through GET /api/jobs/<id>)   # the core's URL: a folder's scripts reach the core here, whatever port it runs on
         if a.get("dispatch") and self.api:   # spec/agent.md §4.3: the core's API, with a key good for this job only
             tok = secrets.token_urlsafe(24)
             self.tokens[tok] = jid
             extra |= {"AETHER_API": self.api, "AETHER_TOKEN": tok}
         with open(self.logs / f"{jid}.err", "w") as err:   # the agent writes its stderr there itself (it outlives a swap)
             p = subprocess.Popen(command(a), cwd=str(self.ws), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                                 bufsize=0, start_new_session=True, env={**os.environ, **self.env(), **extra})
+                                 bufsize=0, start_new_session=True, env={**os.environ, **self.env(), **self.job_env(a["id"], job.get("variant") or ""), **extra})
         h = self.live[jid] = self._handle(p.pid, p.stdin, p.stdout.fileno(), p.wait, bool(a.get("inject")), job["task"], a["id"])
         h["keep"] = p   # the stdout pipe lives as long as the Popen
         h["token"] = tok
@@ -247,16 +272,17 @@ class Runner:
             pass
         if jid in self.stopping:
             self.stopping.discard(jid)
-            again(self.store.set_job, jid, state="stopped", ended=time.time())
+            again(self.store.set_job, jid, state="stopped", ended=time.time(), actions=[])
             return
         done, error = h["done"], h["error"]
         if done and not error:
             cost = done.get("cost")
+            note = str(done.get("note") or "")[:500]
             again(self.store.set_job, jid, state="done", reply=str(done.get("reply") or ""), error="", ended=time.time(),
-                  cost=float(cost) if isinstance(cost, (int, float)) else None)
+                  cost=float(cost) if isinstance(cost, (int, float)) else None, actions=clean_actions(done.get("actions")), note=note)
         else:
             tail = (self.logs / f"{jid}.err").read_text(errors="replace")[-300:] if (self.logs / f"{jid}.err").is_file() else ""
-            again(self.store.set_job, jid, state="failed", error=error or tail or f"the agent exited ({code}) without done", ended=time.time())
+            again(self.store.set_job, jid, state="failed", error=error or tail or f"the agent exited ({code}) without done", ended=time.time(), actions=[])
 
     def _event(self, jid: str, h: dict, raw: bytes):
         try:
@@ -269,6 +295,8 @@ class Runner:
             self._note(self.store.add_line, jid, str(ev["step"])[:300], str(ev["full"]) if ev.get("full") else None)   # full: the step's whole text (optional)
         if ev.get("session"):
             self._note(self.store.set_session, h["task"], h["agent"], str(ev["session"]))
+        if isinstance(ev.get("title"), str) and ev["title"].strip():
+            self._note(self.title, h["task"], ev["title"])
         if ev.get("audio") or ev.get("heard") or ev.get("said") or ev.get("interrupted"):   # 🎙 spec/agent.md §4.2: the words are kept, the sound only played
             for k, mark in (("heard", "🎙 "), ("said", "🔊 ")):
                 if ev.get(k):
@@ -286,6 +314,9 @@ class Runner:
                 print(f"[voice] could not ask the screen: {e!r}", file=sys.stderr, flush=True)
             if not sent:
                 self._write(h, {"type": "ui", "id": ev["ui"].get("id"), "error": "no screen: the mic is not open"})
+        if "actions" in ev and not ev.get("done"):   # buttons while it runs (spec/agent.md §4): a click injects; the next ones, or done's, replace them
+            acts = clean_actions(ev["actions"])
+            self._note(lambda: self.store.set_job(jid, actions=acts))
         if ev.get("error"):
             h["error"] = str(ev["error"])[:500]
         if ev.get("done"):

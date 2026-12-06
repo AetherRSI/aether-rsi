@@ -4,20 +4,25 @@
 <link rel="icon" href="data:,">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<!-- Added to the home screen, it opens without the browser's bars: on a phone turned sideways ▶ full screen fills the screen (Safari keeps its tabs) -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AetherRSI">
+<link rel="manifest" href="static/manifest.webmanifest" crossorigin="use-credentials">
 <title>AetherRSI</title>
 <link rel="stylesheet" href="static/core.css">
 </head>
 <body>
-<header id="head"><b>AetherRSI</b><span class="crumb" id="ver"></span><span id="warn" hidden></span><span id="down" role="alert" hidden></span>
-  <button id="panel-btn" type="button" hidden aria-label="Open the panel" title="Open the panel">▥<span class="lbl"> Panel</span></button></header>
+<header id="head"><b id="title">Your project name</b><a class="crumb" id="ver" href="https://github.com/AetherRSI/aether-rsi" target="_blank" rel="noopener"></a><button type="button" id="verup" hidden></button><span id="warn" hidden></span><span id="down" role="alert" hidden></span>
+  <button id="panel-btn" type="button" hidden aria-label="Open the panel" title="Open the panel">▥</button></header>
 <main id="main">
   <section id="left" aria-label="Tasks and conversation">
     <section id="tpane" aria-label="Tasks">
       <div id="subtabs" class="phd">
         <h2 class="pht">📋 Tasks</h2>
         <span id="total" class="fcount"></span>
-        <button id="tall" type="button" aria-pressed="true" aria-label="All: every task's messages" title="All ― see the messages of every task">🧭</button>
-        <button id="tclose" type="button" aria-expanded="true" aria-label="Fold the task list" title="Fold the task list to one line (the arrow opens it again)">✕</button>
+        <span id="tpick-box" class="btn-group" hidden><button id="tpick" type="button"></button><button id="tpickx" type="button" aria-label="Clear the selection" title="Clear the selection (Esc)">✕</button></span>
+        <span id="tctrls" class="btn-group"><button id="tall" type="button" aria-pressed="true" aria-label="All: every task's messages" title="All ― see the messages of every task">🧭</button><button id="tclose" type="button" aria-expanded="true" aria-label="Fold the task list" title="Fold the task list to one line (the arrow opens it again)">✕</button></span>
       </div>
       <div id="board"></div>
     </section>
@@ -29,16 +34,15 @@
     <div id="phead" class="phd">
       <h2 class="pht" id="tabs">📂 Files</h2>
       <div id="fbar"></div>
-      <button id="panel-full" type="button" aria-pressed="false" aria-label="Widen the panel" title="Widen the panel">⤢</button>
-      <button id="panel-close" type="button" aria-label="Close the panel" title="Close">✕</button>
+      <div id="pctrls" class="btn-group"><button id="panel-full" type="button" aria-pressed="false" aria-label="Widen the panel" title="Widen the panel">⤢</button><button id="panel-close" type="button" aria-label="Close the panel" title="Close">✕</button></div>
     </div>
     <div id="app-files" class="appview" hidden>
       <div class="fx">
         <aside id="ftree" tabindex="0" aria-label="Explorer">
-          <div class="fx-head"><span>EXPLORER</span><span><button type="button" id="fpick" hidden></button><button type="button" id="fws" title="Change the workspace folder">⚙</button><button type="button" id="frefresh" title="Refresh">⟳</button><button type="button" id="fcollapse" title="Collapse folders">⊟</button></span></div>
-          <div id="ffav" role="tree" aria-label="Favorites" hidden></div>
-          <div class="fx-root" id="froot"></div>
-          <div id="frows" role="tree"></div>
+          <div class="fx-head"><span>EXPLORER</span><span class="fx-tools"><button type="button" id="fpick" hidden></button><span class="btn-group fx-ctrls"><button type="button" id="fmkdir" title="New folder" aria-label="New folder">+</button><button type="button" id="fws" title="Change the workspace folder">⚙</button><button type="button" id="frefresh" title="Refresh">⟳</button><button type="button" id="fcollapse" title="Collapse folders">⊟</button></span></span></div>
+          <section class="fsec" data-sec="fav"><div class="fsec-h"><button type="button" class="fsec-t" aria-expanded="true"><span class="fsec-tw"></span>Favorites</button></div><div id="ffav" class="fsec-b" role="tree" aria-label="Favorites"></div></section>
+          <section class="fsec" data-sec="hist"><div class="fsec-h"><button type="button" class="fsec-t" aria-expanded="true"><span class="fsec-tw"></span>History</button><button type="button" id="fhclear" class="fsec-a" title="Clear the history" aria-label="Clear the history"></button></div><div id="fhist" class="fsec-b" role="tree" aria-label="History"></div></section>
+          <section class="fsec fsec-docs" data-sec="docs"><div class="fsec-h"><button type="button" class="fsec-t" aria-expanded="true"><span class="fsec-tw"></span><span id="froot"></span></button></div><div id="frows" class="fsec-b" role="tree"></div></section>
         </aside>
         <div class="fsash" title="Drag to resize"></div>
         <section class="fmain"><div id="fbody"></div></section>
@@ -60,17 +64,155 @@
   <div id="atmenu" role="listbox" aria-label="Mention a quote" hidden></div>
 </form>
 <dialog id="wsdlg" aria-labelledby="wsdlg-h">
-  <form id="wsform">
-    <h2 id="wsdlg-h">📂 Workspace folder</h2>
-    <p>The folder the Files panel shows and agents work in. Agents may read and write anything inside it, so pick a project folder, not your home.</p>
-    <label for="wspath">Absolute path</label>
-    <input id="wspath" type="text" autocomplete="off" spellcheck="false" placeholder="~/work/my-project  or  /absolute/path/to/my-project">
-    <p id="wsnote" hidden></p>
-    <p id="wserr" role="alert" hidden></p>
-    <div id="wsrecent" hidden><label id="wsrecent-h">Recent</label><div id="wslist" role="group" aria-labelledby="wsrecent-h"></div></div>
-    <div id="wsvertex" hidden><label>Model access (Vertex AI)</label><p id="wsvtext"></p><p class="wshint">Changed in a terminal, not here: <code>aether setup vertex --project ID [--key FILE]</code></p></div>
-    <div class="wsrow"><button type="button" id="wscancel">Cancel</button><button type="submit" id="wsok">Use this folder</button></div>
-  </form>
+  <div class="setwrap">
+    <nav id="setnav" aria-label="Settings">
+      <h2 id="wsdlg-h">Settings</h2>
+      <div role="tablist" aria-orientation="vertical" aria-labelledby="wsdlg-h">
+        <button type="button" role="tab" data-pane="ws" data-icon="FolderOpen" aria-selected="true">Workspace</button>
+        <button type="button" role="tab" data-pane="trust" data-icon="VerifiedUser">Run permission</button>
+        <button type="button" role="tab" data-pane="models" data-icon="Neurology">Model access</button>
+        <button type="button" role="tab" data-pane="ext" data-icon="Extension">Extensions</button>
+        <button type="button" role="tab" data-pane="agents" data-icon="SmartToy">Agents</button>
+        <button type="button" role="tab" data-pane="previews" data-icon="Visibility">Previews</button>
+        <button type="button" role="tab" data-pane="core" data-icon="Autorenew">Core</button>
+      </div>
+    </nav>
+    <div class="setbody">
+      <button type="button" id="setclose" aria-label="Close the settings" title="Close (Esc)"></button>
+      <p id="wserr" role="alert" hidden></p>
+      <form id="wsform" class="setpane" data-pane="ws" role="tabpanel">
+        <h3>Workspace folder</h3>
+        <p>The folder the Files panel shows and agents work in. Agents may read and write anything inside it, so pick a project folder, not your home.</p>
+        <label for="wspath">Absolute path</label>
+        <input id="wspath" type="text" autocomplete="off" spellcheck="false" placeholder="~/work/my-project  or  /absolute/path/to/my-project">
+        <p id="wsnote" hidden></p>
+        <div id="wsrecent" hidden><label id="wsrecent-h">Recent</label><div id="wslist" role="group" aria-labelledby="wsrecent-h"></div></div>
+        <div class="wsrow"><button type="button" id="wscancel">Cancel</button><button type="submit" id="wsok">Use this folder</button></div>
+        <div id="wstitle"><label for="wstname">Name in the header</label>
+          <div class="wsv"><input id="wstname" type="text" autocomplete="off" spellcheck="false" maxlength="40" placeholder="Your project name">
+            <button type="button" id="wstsave">Save</button><span id="wstok" role="status"></span></div>
+          <p class="wshint">Shown in the header and the browser tab on every device. Empty brings back “Your project name”.</p></div>
+      </form>
+      <section class="setpane" data-pane="trust" role="tabpanel" hidden>
+        <h3>Run permission</h3>
+        <div id="wstrust"><p id="wsttext"></p><div id="wstlist" role="list" aria-label="Trusted folders" hidden></div>
+          <p class="wshint">A trusted folder's own code may run: its extensions/ commands, and the agents' settings, hooks and MCP servers there. Only a person grants it here ―― a request from an agent's job is refused.</p>
+          <button type="button" id="wstrustbtn">Trust the workspace folder</button></div>
+      </section>
+      <section class="setpane" data-pane="models" role="tabpanel" hidden>
+        <h3>Model access</h3>
+        <div id="wsvertex"><p id="wsvtext"></p>
+          <div class="wsv" role="radiogroup" aria-label="How agents reach the models">
+            <label class="wsvp"><input type="radio" name="wsvprov" value="aistudio"> Google AI Studio <small>a personal key, free tier</small></label>
+            <label class="wsvp"><input type="radio" name="wsvprov" value="vertex"> Vertex AI <small>a Google Cloud project</small></label></div>
+          <div id="wsvai" class="wsv" hidden><input id="wsvaikey" type="password" autocomplete="off" spellcheck="false" placeholder="paste your AI Studio key (AIza…)" aria-label="AI Studio key">
+            <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener">Get a free key</a></div>
+          <div id="wsvaim" class="wsv" hidden><select id="wsvaimodel" aria-label="AI Studio model"></select><button type="button" id="wsvaitest">Try it</button>
+            <button type="button" id="wsvaisave">Save</button><span id="wsvaires" role="status"></span></div>
+          <div id="wsvvx"><div class="wsv"><input id="wsvproject" type="text" autocomplete="off" spellcheck="false" placeholder="project id" aria-label="Google Cloud project">
+            <input id="wsvregion" type="text" autocomplete="off" spellcheck="false" placeholder="global" aria-label="Region">
+            <select id="wsvkey" aria-label="How agents sign in"></select><button type="button" id="wsvsave">Save</button></div>
+          <div class="wsv"><input id="wsvfile" type="file" accept=".json,application/json" hidden><button type="button" id="wsvup">Bring in a key file…</button></div></div>
+          <p><span id="wsvok" role="status"></span></p>
+          <p class="wshint">Saved to settings.json; agents use it from their next task. AI Studio sets the Vertex settings aside and makes Gemini (AI Studio) the default agent unless the workspace's own agent was chosen (it stays); Try it says OK when the model or one the agent falls back to answers. Its key is shown only as its last 4 characters. A key file brought in stays in the core's data folder (keys/, owner-only): never listed, shown or served.</p></div>
+      </section>
+      <section class="setpane" data-pane="ext" role="tabpanel" hidden>
+        <h3>Extensions</h3>
+        <p>Folders and Git repositories of extensions (agents, previews, apps) read whatever the workspace is. Read-only repositories stay hidden in the core's data folder (repos/); writable ones clone into the workspace's extensions/ so you and agents can edit them, open apps in Files, and push back.</p>
+        <div id="sxlist" role="list" aria-label="Extension folders and repositories"></div>
+        <div class="setadd" id="sxgh">
+          <div class="wsv">
+            <label for="sxghbtn" class="sxgh-h">GitHub sign-in (for private repositories)</label>
+            <button type="button" id="sxghbtn">Sign in with GitHub</button>
+            <button type="button" id="sxghcfgbtn" class="lnk">App settings</button>
+            <span id="sxghok" role="status"></span>
+          </div>
+          <div id="sxghlist" class="wstlist" role="list" aria-label="Signed-in GitHub accounts" hidden></div>
+          <div id="sxghcfg" class="wsv" hidden>
+            <input id="sxghcid" type="text" autocomplete="off" spellcheck="false" placeholder="GitHub App / OAuth App Client ID" aria-label="GitHub Client ID">
+            <select id="sxghmode" aria-label="GitHub App type">
+              <option value="auto">Auto (OAuth App: repo / GitHub App)</option>
+              <option value="repo read:user">OAuth App (repo scope)</option>
+              <option value="">GitHub App (App permissions)</option>
+            </select>
+            <input id="sxghhost" type="text" autocomplete="off" spellcheck="false" value="github.com" placeholder="github.com" aria-label="GitHub host">
+          </div>
+          <div id="sxghflow" class="sxghflow" hidden>
+            <span>Enter code <code id="sxghcode"></code> at <a id="sxghuri" href="https://github.com/login/device" target="_blank" rel="noopener">github.com/login/device</a></span>
+            <button type="button" id="sxghcopy">Copy &amp; open</button>
+            <button type="button" id="sxghcancel">Cancel</button>
+            <small id="sxghstat" role="status"></small>
+          </div>
+          <div id="sxghpick" class="wsv" hidden>
+            <select id="sxghrepo" aria-label="Pick a GitHub repository"></select>
+            <button type="button" id="sxghuse">Fill URL</button>
+          </div>
+          <div id="sxnew" class="sxnew" hidden>
+            <div class="wsv"><span class="sxgh-h" id="sxnewh">Git repository for a folder</span>
+              <select id="sxnewmode" aria-label="A new repository or one that exists">
+                <option value="new">Make a new repository</option>
+                <option value="existing">Use a repository that exists</option></select>
+              <select id="sxnewacc" aria-label="GitHub sign-in to use"></select></div>
+            <div class="wsv" id="sxnewnew"><input id="sxnewowner" type="text" autocomplete="off" spellcheck="false" placeholder="owner (you)" aria-label="Owner: you, or an organization">
+              <span aria-hidden="true">/</span>
+              <input id="sxnewname" type="text" autocomplete="off" spellcheck="false" placeholder="repository name" aria-label="Repository name">
+              <label class="sxchk"><input id="sxnewpriv" type="checkbox" checked> Private</label></div>
+            <div class="wsv" id="sxnewold" hidden><input id="sxnewurl" type="text" list="sxnewurls" autocomplete="off" spellcheck="false" placeholder="https://github.com/owner/repo  ·  git@github.com:owner/repo.git  (▾ the listed ones)" aria-label="URL of the repository"><datalist id="sxnewurls"></datalist></div>
+            <div class="wsv"><input id="sxnewsrc" type="text" autocomplete="off" spellcheck="false" placeholder="folder of the workspace to put in (e.g. extensions/my-app) ―― empty: an empty repository" aria-label="Workspace folder to put in the repository">
+              <label class="sxchk" title="After the push, the original folder goes; its copy stays in the clone. Unticked: the folder stays where it is and its ⬇ ▾ Push / Pull copy it again"><input id="sxnewmove" type="checkbox"> Move it</label></div>
+            <div class="wsv"><input id="sxnewsub" type="text" autocomplete="off" spellcheck="false" placeholder="folder in the repository (empty: its top)" aria-label="Folder in the repository the folder goes to"></div>
+            <div class="wsv"><input id="sxnewmsg" type="text" autocomplete="off" spellcheck="false" placeholder="first commit message (Initial commit)" aria-label="First commit message">
+              <button type="button" id="sxnewgo">Create &amp; push</button><button type="button" id="sxnewcancel" class="lnk">Cancel</button><span id="sxnewok" role="status"></span></div>
+            <p class="wshint" id="sxnewhint">GitHub makes the repository, it is listed as writable (workspace extensions/&lt;owner&gt;-&lt;name&gt;), and the folder is copied in and pushed. Files that look like secrets (.env, credentials*.json, keys) stop the push. The AetherRSI GitHub App needs Administration (write) and access to All repositories; an OAuth App sign-in needs the repo scope.</p>
+          </div>
+          <p class="wshint">Uses GitHub Device Flow (no client secret). Tokens stay in the core's data folder (keys/, owner-only) and refresh automatically; never shown, served or given to agents.</p>
+        </div>
+        <div class="setadd">
+          <label for="sxurl">Add a Git repository or a folder</label>
+          <div class="wsv"><input id="sxurl" type="text" autocomplete="off" spellcheck="false" placeholder="https://github.com/you/extensions.git  ·  git@github.com:you/private.git  ·  /abs/folder"></div>
+          <div class="wsv" id="sxrepo"><input id="sxbranch" type="text" autocomplete="off" spellcheck="false" placeholder="branch (default)" aria-label="Branch">
+            <input id="sxpath" type="text" autocomplete="off" spellcheck="false" placeholder="folder in it (extensions/ or the top)" aria-label="Folder in the repository">
+            <select id="sxauth" aria-label="How to sign in to the repository">
+              <option value="none">Public</option>
+              <option value="ssh">Private: this machine's SSH key (git@…)</option>
+              <option value="token_file">Private: a token pasted here</option>
+              <option value="token_env">Private: a token in an environment variable</option></select>
+            <select id="sxplace" aria-label="Where the repository is kept">
+              <option value="data">Read-only (core data)</option>
+              <option value="workspace">Writable (workspace extensions/)</option></select></div>
+          <div class="wsv" id="sxtok" hidden><input id="sxtoken" type="password" autocomplete="off" spellcheck="false" placeholder="paste the token (GitHub: a fine-grained token with Contents: read)" aria-label="Token">
+            <input id="sxenv" type="text" autocomplete="off" spellcheck="false" placeholder="GITHUB_TOKEN" aria-label="Environment variable that holds the token"></div>
+          <div class="wsv"><button type="button" id="sxadd">Add</button><button type="button" id="sxsync">Sync all</button><span id="sxok" role="status"></span></div>
+          <p class="wshint">Saved to settings.json extensions. A token pasted here stays in the core's data folder (keys/, owner-only): never shown, served or given to agents; git gets it for the one command, not in the URL or the clone's settings. A private repository on SSH uses this machine's keys and never asks.</p>
+        </div>
+      </section>
+      <section class="setpane" data-pane="agents" role="tabpanel" hidden>
+        <h3>Agents</h3>
+        <p>Every agent found. Turn one off to leave it out of Send ▾ on this machine. Settings: one agent, several setups (a model each, say) picked under Send ▾ ―― each is environment for the agent, one NAME=value per line.</p>
+        <div id="salist" role="list" aria-label="Agents"></div>
+      </section>
+      <section class="setpane" data-pane="previews" role="tabpanel" hidden>
+        <h3>Previews</h3>
+        <p>Every preview found and the file types it opens. Turned off, a file opens with the next preview that takes it.</p>
+        <div id="splist" role="list" aria-label="Previews"></div>
+        <div id="wsgrant" hidden><label>Previews allowed</label><div id="wsglist" role="list" aria-label="Previews allowed"></div>
+          <p class="wshint">A preview that asks for more than showing a file (reading beside it, a server of its own, starting a task) does it only where you allowed it. Kept on this machine; only a person allows or takes back.</p></div>
+      </section>
+      <section class="setpane" data-pane="core" role="tabpanel" hidden>
+        <h3>Core &amp; updates</h3>
+        <p>How AetherRSI itself is installed on this machine. When installed with <code>pip</code> (from PyPI or a Git repository), updates are checked automatically and can be applied here.</p>
+        <div id="coreinfo" class="setlist"></div>
+        <div class="wsv coreacts">
+          <button type="button" id="corechk">Check now</button>
+          <button type="button" id="coreupd" hidden>Update &amp; restart</button>
+          <button type="button" id="corerestart" hidden>Restart</button>
+          <span id="coreok" role="status"></span>
+        </div>
+        <pre id="corelog" hidden></pre>
+        <p id="corehint" class="wshint"></p>
+      </section>
+    </div>
+  </div>
 </dialog>
 <dialog id="depdlg" class="dlg" aria-labelledby="depdlg-h">
   <form method="dialog">
@@ -86,6 +228,37 @@
     <ul id="oklist"></ul>
     <p id="okwhat"></p>
     <div class="wsrow"><button value="no" id="okno">Cancel</button><button value="ok" id="okyes">Send anyway</button></div>
+  </form>
+</dialog>
+<dialog id="appdlg" class="dlg" aria-labelledby="appdlg-h">
+  <form method="dialog">
+    <h2 id="appdlg-h">🧩 The app is running</h2>
+    <p id="appwhat"></p>
+    <div class="wsrow"><button value="no" id="appno">Cancel</button><button value="keep" id="appkeep">Keep it running</button><button value="stop" id="appstop">Close it</button></div>
+  </form>
+</dialog>
+<dialog id="permdlg" class="dlg" aria-labelledby="permdlg-h">
+  <form method="dialog">
+    <h2 id="permdlg-h">⚠ A command needs your permission</h2>
+    <p id="permwho"></p>
+    <pre id="permcmd" class="permcmd"></pre>
+    <div class="wsrow permrow">
+      <button value="no" id="permno">Cancel</button>
+      <button value="once" id="permonce" class="primary">Allow once</button>
+      <button value="session" id="permsess">Allow for this session</button>
+      <button value="always" id="permalways">Always allow</button>
+      <button value="auto" id="permauto" title="Switch this agent's approval mode to AUTO (yolo) and go on with this command">Switch to AUTO</button>
+      <button value="retry" id="permretry" class="primary">Rewrite and go on</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="mkdirdlg" class="dlg" aria-labelledby="mkdirdlg-h">
+  <form id="mkdirform">
+    <h2 id="mkdirdlg-h">📁 New folder</h2>
+    <p id="mkdirwhere"></p>
+    <input id="mkdirinp" type="text" autocomplete="off" spellcheck="false" placeholder="Folder name" aria-label="Folder name">
+    <p id="mkdirerr" role="alert" hidden></p>
+    <div class="wsrow"><button type="button" id="mkdircancel">Cancel</button><button type="submit" id="mkdirok">Create</button></div>
   </form>
 </dialog>
 <script src="static/icons.js"></script>

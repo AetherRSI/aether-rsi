@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -59,8 +60,9 @@ def listing(ws: Path, rel: str, deny=()) -> dict:
 
 def _app_ui(app: dict) -> dict:
     """What the shell needs of an app's manifest."""
-    return {"label": app["label"], "entry": app.get("entry") or "", "url": app.get("url") or "", "rules": app.get("agent_rules") or "",
-            "ports": app.get("ports") or [], "history": app.get("history") or []}
+    return {"id": app["id"], "label": app["label"], "entry": app.get("entry") or "", "url": app.get("url") or "", "rules": app.get("agent_rules") or "",
+            "ports": app.get("ports") or [], "history": app.get("history") or [], "run": app.get("run") is True,
+            "start": bool(app.get("start")), "stop": bool(app.get("stop")), "external": app.get("external") is True, "log": app.get("log") or ""}
 
 
 def read(ws: Path, rel: str, deny=()) -> str:
@@ -72,31 +74,129 @@ def read(ws: Path, rel: str, deny=()) -> str:
     return p.read_text(encoding="utf-8", errors="replace")
 
 
-MAX_UPLOAD = 500_000_000
+def mkdir(ws: Path, folder: str, name: str, deny=()) -> str:
+    """Make a new folder inside folder without replacing anything."""
+    name = (name or "").strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError("a folder name, without slashes")
+    if name in HIDDEN:
+        raise ValueError(f"{name} is not shown in the tree")
+    d = resolve(ws, folder, deny)
+    if not d.is_dir():
+        raise FileNotFoundError(folder)
+    p = resolve(ws, f"{folder}/{name}".lstrip("/"), deny)
+    if p.exists() or p.is_symlink():
+        raise ValueError(f"{name} already exists")
+    try:
+        p.mkdir(parents=False, exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"{name} already exists")
+    return str(p.relative_to(ws))
 
 
-def upload(ws: Path, folder: str, name: str, body, size: int, deny=()) -> str:
-    """A file dropped on the tree: written into folder (made when missing) without replacing anything ―― a name already taken
-    becomes "name (2).ext". body is read in chunks into a hidden temp file first, so a broken upload leaves nothing behind."""
+MAX_UPLOAD = 1_000_000_000   # past this, only when the person said yes to "send it anyway" (big=True)
+UPLOAD_ID = re.compile(r"[A-Za-z0-9]{8,64}")
+UPLOAD_STALE = 24 * 3600
+
+
+def _upload_tmp(ws: Path, folder: str, name: str, uid: str = "", deny=()) -> tuple[Path, Path]:
     if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
         raise ValueError("a file name, without folders")
     if name in HIDDEN:
         raise ValueError(f"{name} is not shown in the tree")
-    if size > MAX_UPLOAD:
-        raise ValueError(f"file is larger than {MAX_UPLOAD // 1_000_000} MB")
+    if uid and not UPLOAD_ID.fullmatch(uid):
+        raise ValueError("a broken piece of an upload")
     d = resolve(ws, folder, deny)
+    return d, d / (f".{name}.{uid}.aether-upload" if uid else f".{name}.aether-upload")
+
+
+def upload_status(ws: Path, folder: str, name: str, uid: str, deny=()) -> int:
+    """Bytes already saved for a chunked upload (0 when missing)."""
+    if not uid:
+        raise ValueError("a broken piece of an upload")
+    _, tmp = _upload_tmp(ws, folder, name, uid, deny)
+    return tmp.stat().st_size if tmp.is_file() else 0
+
+
+def upload_abort(ws: Path, folder: str, name: str, uid: str, deny=()) -> bool:
+    """Remove an unfinished chunked upload's temp file."""
+    if not uid:
+        raise ValueError("a broken piece of an upload")
+    _, tmp = _upload_tmp(ws, folder, name, uid, deny)
+    if not tmp.is_file():
+        return False
+    tmp.unlink(missing_ok=True)
+    return True
+
+
+def _sweep_uploads(d: Path, keep: Path | None = None, max_age: float = UPLOAD_STALE) -> None:
+    cutoff = time.time() - max_age
+    for p in d.iterdir():
+        if p != keep and p.name.startswith(".") and p.name.endswith(".aether-upload") and p.is_file():
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def upload(ws: Path, folder: str, name: str, body, size: int, deny=(), part=None, big=False) -> str | None:
+    """A file dropped on the tree: written into folder (made when missing) without replacing anything ―― a name already taken
+    becomes "name (2).ext". body is read in chunks into a hidden temp file first, so a broken upload leaves nothing behind.
+    part=(id, offset, total): one piece of a file sent in pieces (an entrance refuses a large body: Cloud Run over 32 MB, Cloudflare over 100 MB);
+    the pieces come in order onto the same temp file, and the last one places it ―― until then this returns None.
+    On a dropped connection mid-piece, completed bytes before offset are kept so the client can retry from offset.
+    big: the person agreed to a file over MAX_UPLOAD."""
+    uid, offset, total = part or ("", 0, size)
+    if part and (not UPLOAD_ID.fullmatch(uid) or offset < 0 or size < 0 or offset + size > total):
+        raise ValueError("a broken piece of an upload")
+    if total > MAX_UPLOAD and not big:
+        raise ValueError(f"file is larger than {MAX_UPLOAD // 1_000_000} MB")
+    d, _ = _upload_tmp(ws, folder, name, uid, deny)
     d.mkdir(parents=True, exist_ok=True)
-    d = resolve(ws, folder, deny)   # again: a link made meanwhile must not lead outside
-    tmp = d / f".{name}.aether-upload"
+    d, tmp = _upload_tmp(ws, folder, name, uid, deny)   # again: a link made meanwhile must not lead outside
+    if part and offset == 0:
+        _sweep_uploads(d, keep=tmp)
+    done = False
     try:
-        with open(tmp, "xb") as f:
+        cur = tmp.stat().st_size if tmp.is_file() else 0
+        if part and cur >= offset + size:
+            # Retry of a piece whose response was lost: verify the incoming body and continue cleanly.
+            done = True
             left = size
             while left > 0:
                 chunk = body.read(min(left, 1 << 20))
                 if not chunk:
                     raise ValueError("the upload stopped before its end")
-                f.write(chunk)
                 left -= len(chunk)
+            if cur < total:
+                return None
+            done = False
+        else:
+            if offset and cur != offset:
+                done = bool(part and tmp.is_file())
+                raise ValueError("a piece of the upload came out of order")
+            mode = "r+b" if (part and tmp.is_file()) else "xb"
+            with open(tmp, mode) as f:
+                if mode == "r+b":
+                    f.seek(offset)
+                left = size
+                try:
+                    while left > 0:
+                        chunk = body.read(min(left, 1 << 20))
+                        if not chunk:
+                            raise ValueError("the upload stopped before its end")
+                        f.write(chunk)
+                        left -= len(chunk)
+                except Exception:
+                    if part and offset > 0:
+                        f.flush()
+                        f.truncate(offset)
+                        done = True
+                    raise
+            if offset + size < total:
+                done = True   # more pieces to come: keep the temp file
+                return None
         stem, dot, ext = name.rpartition(".") if "." in name.lstrip(".") else (name, "", "")
         for i in range(1, 1000):
             p = d / (name if i == 1 else f"{stem} ({i}){dot}{ext}")
@@ -107,10 +207,8 @@ def upload(ws: Path, folder: str, name: str, body, size: int, deny=()) -> str:
                 continue
         raise ValueError("too many files with this name")
     finally:
-        tmp.unlink(missing_ok=True)
-
-
-MAX_ZIP = 2_000_000_000
+        if not done:
+            tmp.unlink(missing_ok=True)
 
 
 def left_out(p: Path) -> set:
@@ -121,22 +219,30 @@ def left_out(p: Path) -> set:
 
 
 def _skip(p: Path, d: str, x: str, past: set, history: bool) -> bool:
-    """Without past data (history=False): a path named in "history", or a venv (pyvenv.cfg: it holds this machine's paths and
-    binaries, so it is made again where the folder goes)."""
+    """A venv (pyvenv.cfg: it holds this machine's paths and binaries, so it is made again where the folder goes) is always left
+    out; without past data (history=False), a path named in "history" is also left out."""
+    if (Path(d) / x / "pyvenv.cfg").is_file():
+        return True
     if history:
         return False
-    r = (Path(d) / x).relative_to(p).as_posix()
-    return r in past or (Path(d) / x / "pyvenv.cfg").is_file()
+    return (Path(d) / x).relative_to(p).as_posix() in past
 
 
-def zip_folder(ws: Path, rel: str, out, deny=(), history=True) -> str:
-    """⬇ on a folder or an app: what the tree shows of it (HIDDEN, the locked core, secrets and links out are left out), as a zip
-    written into out, each name under "<folder>/". Returns the file name to save it as: "<folder>.folder.zip".
-    history=False (an app): its past data and venvs are left out (see _skip); a past-data folder stays, empty, so the app finds it."""
+# Already compressed: deflating them again costs most of the time of a big ⬇ and saves almost nothing (2026-11-23: 900 MB of png and
+# pdf took 18.7 s deflated, 3.1 s stored), so they are stored as they are
+STORED = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic", ".pdf", ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".mp3", ".m4a",
+          ".aac", ".ogg", ".opus", ".flac", ".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".docx", ".xlsx", ".pptx", ".woff2", ".whl"}
+
+
+def zip_pick(ws: Path, rel: str, deny=(), history=True) -> tuple[str, list, list]:
+    """⬇ on a folder or an app: what the tree shows of it (HIDDEN, the locked core, secrets, links out and venvs are left out) ――
+    (the file name to save it as: "<folder>.folder.zip", [(real path, name in the zip)], [empty folders]), each name under "<folder>/".
+    history=False (an app): its past data are also left out (see _skip); a past-data folder stays, empty, so the app finds it.
+    Every refusal (not found, outside) is raised here, before anything is written: the server sends the zip while zip_write makes it."""
     p = resolve(ws, rel, deny)
     if p == ws or not p.is_dir():
         raise FileNotFoundError(rel)
-    picked, total, empty, past = [], 0, [], set() if history else left_out(p)
+    picked, empty, past = [], [], set() if history else left_out(p)
     for d, dirs, names in os.walk(p):
         dirs[:] = sorted(x for x in dirs if x not in HIDDEN and not (Path(d) / x).is_symlink())   # a linked folder is not walked into
         for x in [x for x in dirs if _skip(p, d, x, past, history)]:
@@ -152,17 +258,24 @@ def zip_folder(ws: Path, rel: str, out, deny=(), history=True) -> str:
             except Outside:
                 continue
             if real.is_file():
-                total += real.stat().st_size
-                if total > MAX_ZIP:
-                    raise ValueError(f"folder is larger than {MAX_ZIP // 1_000_000} MB")
                 picked.append((real, f"{p.name}/{f.relative_to(p).as_posix()}"))
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(f"{p.name}/", "")
+    return f"{p.name}.folder.zip", picked, [f"{p.name}/", *empty]
+
+
+def zip_write(picked: list, empty: list, out):
+    """The zip of zip_pick into out ―― a file, or a stream that cannot seek (the zip then carries each size after its data)."""
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
         for e in empty:
             z.writestr(e, "")
         for real, arc in picked:
-            z.write(real, arc)
-    return f"{p.name}.folder.zip"
+            z.write(real, arc, zipfile.ZIP_STORED if real.suffix.lower() in STORED else zipfile.ZIP_DEFLATED)
+
+
+def zip_folder(ws: Path, rel: str, out, deny=(), history=True) -> str:
+    """zip_pick, then zip_write into out. Returns the file name to save it as."""
+    name, picked, empty = zip_pick(ws, rel, deny, history)
+    zip_write(picked, empty, out)
+    return name
 
 
 FOLDER_ZIP = ".folder.zip"
@@ -182,7 +295,7 @@ def unzip_folder(ws: Path, rel: str, base: str, deny=()) -> str:
     except zipfile.BadZipFile:
         raise ValueError("not a zip file")
     with z:
-        picked, total = [], 0
+        picked = []
         for info in z.infolist():
             name = info.filename.replace("\\", "/") if info.create_system == 0 else info.filename   # made on Windows: "\" is its separator
             parts = [x for x in name.split("/") if x not in ("", ".")]
@@ -190,9 +303,6 @@ def unzip_folder(ws: Path, rel: str, base: str, deny=()) -> str:
                 raise ValueError(f"unsafe name in the zip: {info.filename}")
             if not parts or info.is_dir() or (info.external_attr >> 16) & 0o170000 == 0o120000 or any(x in HIDDEN for x in parts):
                 continue
-            total += info.file_size
-            if total > MAX_ZIP:
-                raise ValueError(f"zip unpacks to more than {MAX_ZIP // 1_000_000} MB")
             picked.append((info, parts))
         if picked and len({p[0] for _, p in picked}) == 1 and all(len(p) > 1 for _, p in picked):
             picked = [(i, p[1:]) for i, p in picked]
@@ -202,7 +312,7 @@ def unzip_folder(ws: Path, rel: str, base: str, deny=()) -> str:
                 t = tmp.joinpath(*parts)
                 t.parent.mkdir(parents=True, exist_ok=True)
                 with z.open(info) as src, open(t, "xb") as dst:   # "x": two entries of one name keep the first
-                    left = MAX_ZIP
+                    left = max(info.file_size, 0)
                     while chunk := src.read(1 << 20):
                         left -= len(chunk)
                         if left < 0:

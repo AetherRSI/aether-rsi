@@ -250,11 +250,14 @@ def main(argv=None):
         print(f"aether: port {a.port} on {a.host} {why}. Start on another one with --port {a.port + 1}", file=sys.stderr)
         return 2
     c = srv.core
+    c.restart_argv = list(argv)
+    c.on_restart = srv.server_close
     where = c.ws or f"(not set: enter it in the page{' ― ' + c.ws_error if c.ws_error else ''})"
     print(f"AetherRSI {VERSION}  http://{a.host}:{a.port}/  workspace={where}  core {'locked 🔒' if c.locked else 'UNLOCKED 🔓'} ({c.lock_reason})", flush=True)
     for e in c.info()["errors"]:
         print(f"  extension skipped: {e}", flush=True)
     if a.reload:
+        c.auto_reload = True   # changed code is the Reloader's: Settings › Core asks for no restart
         from .reload import Reloader
         Reloader(c, argv, log=lambda m: print(m, flush=True)).start()
     try:

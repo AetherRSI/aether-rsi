@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from conformance.helpers import NO_PRIVATE, NO_SAMPLES, PRIVATE, SAMPLES, Live
+from conformance.helpers import NO_SAMPLES, SAMPLES, Live
 from aether import extensions
 
 
@@ -55,6 +55,15 @@ class Rules(unittest.TestCase):
             self.assertTrue(self.bad({**OK, "id": bad}), bad)
         self.assertTrue(self.bad({**OK, "label": ""}))
 
+    def test_an_apps_log_and_an_agent_that_learns_from_ratings(self):
+        app = {"aether": "0.1", "kind": "app", "id": "a", "label": "A", "entry": "index.html"}
+        self.assertEqual(self.bad({**app, "log": "logs/index.json"}), [])   # need not exist yet: 📊 shows once it does
+        for bad in ("../x.json", "/etc/hosts", "", 3):
+            self.assertTrue(self.bad({**app, "log": bad}), bad)
+        agent = {"aether": "0.1", "kind": "agent", "id": "a", "label": "A", "command": ["{python}", "{dir}/a.py"]}
+        self.assertEqual(self.bad({**agent, "rate": True}), [])
+        self.assertTrue(self.bad({**agent, "rate": "yes"}))
+
     def test_entry_stays_inside(self):
         self.assertTrue(self.bad({**OK, "entry": "../index.html"}))
         self.assertTrue(self.bad({**OK, "entry": "/etc/hosts"}))
@@ -65,6 +74,8 @@ class Rules(unittest.TestCase):
         self.assertTrue(self.bad({**OK, "match": ["md"]}))
         self.assertEqual(self.bad({**OK, "match": ["*"]}), [])   # fallback for types no other preview takes
         self.assertTrue(self.bad({**OK, "binary": "yes"}))
+        self.assertTrue(self.bad({**OK, "stream": "yes"}))
+        self.assertEqual(self.bad({**OK, "stream": True}), [])
         self.assertTrue(self.bad({**OK, "match": ["md"]}))
 
     def test_agent(self):
@@ -98,6 +109,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.bad({**a, "ports": [8771, 8781]}, ("index.html",)), [])
         for ports in (8771, ["8771"], [0], [70000], [True], [8771.0]):
             self.assertTrue(self.bad({**a, "ports": ports}, ("index.html",)), ports)
+
+    def test_app_run(self):
+        """run: the page may start a task of its own on the person's click (aether.run) ―― true or false, nothing else."""
+        a = {"aether": "0.1", "kind": "app", "id": "a", "label": "A", "entry": "index.html"}
+        for run in (True, False):
+            self.assertEqual(self.bad({**a, "run": run}, ("index.html",)), [], run)
+        for run in ("true", 1, None):
+            self.assertTrue(self.bad({**a, "run": run}, ("index.html",)), run)
 
     def test_app_served_by_a_program_on_this_machine(self):
         """An app may give url (a loopback server's page) instead of entry; nothing else, nothing outside this machine."""
@@ -199,7 +218,7 @@ class Spare(unittest.TestCase):
         bare = Live(Path(tempfile.mkdtemp()))
         try:
             info = bare.json("api/info")[1]
-            self.assertEqual([(a["id"], a["spare"]) for a in info["agents"]], [("claude-code", True)])
+            self.assertEqual([(a["id"], a["spare"]) for a in info["agents"]], [("claude-code", True), ("gemini", True)])
             self.assertEqual(info["agent"], "claude-code")
         finally:
             bare.close()
@@ -296,120 +315,105 @@ class TwoAuthors(unittest.TestCase):
         self.assertEqual(code, 403)
 
 
-@unittest.skipUnless(PRIVATE, NO_PRIVATE)
-class GeminiArgon(unittest.TestCase):
-    """gemini-argon/agent.py retries transient fetch failed errors with --resume and configures retryFetchErrors / ipv4first."""
-
-    def test_settings_and_env_helpers(self):
-        import importlib.util
-        ag_path = PRIVATE / "agent/gemini-argon/agent.py"
-        spec = importlib.util.spec_from_file_location("gemini_argon_agent", ag_path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        home = Path(tempfile.mkdtemp())
-        (home / ".gemini").mkdir()
-        (home / ".gemini/settings.json").write_text('{"theme": "Atom One"}', encoding="utf-8")
-        mod.ensure_gemini_settings(home)
-        cfg = json.loads((home / ".gemini/settings.json").read_text(encoding="utf-8"))
-        self.assertEqual(cfg["theme"], "Atom One")
-        self.assertIs(cfg["general"]["retryFetchErrors"], True)
-        env = mod.gemini_env({"NODE_OPTIONS": "--max-old-space-size=4096"})
-        self.assertIn("--dns-result-order=ipv4first", env["NODE_OPTIONS"])
-        self.assertIn("--max-old-space-size=4096", env["NODE_OPTIONS"])
-
-    def test_auto_resumes_on_fetch_failed(self):
-        import subprocess
-        import sys
-        ag_path = PRIVATE / "agent/gemini-argon/agent.py"
-        tmp = Path(tempfile.mkdtemp())
-        state_file = tmp / "count.txt"
-        args_log = tmp / "args.jsonl"
-        fake = tmp / "fake_gemini.py"
-        fake.write_text(
-            f"#!{sys.executable}\n"
-            "import json, pathlib, sys\n"
-            f"sf = pathlib.Path({str(state_file)!r})\n"
-            f"af = pathlib.Path({str(args_log)!r})\n"
-            "n = int(sf.read_text()) if sf.exists() else 0\n"
-            "sf.write_text(str(n + 1))\n"
-            "with af.open('a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "print(json.dumps({'type': 'init', 'session_id': 'sid-123'}), flush=True)\n"
-            "if n == 0:\n"
-            "    print(json.dumps({'type': 'tool_use', 'tool_name': 'read_file', 'parameters': {'file_path': 'a.md'}}), flush=True)\n"
-            "    sys.stderr.write('[API Error: exception TypeError: fetch failed sending request]\\n')\n"
-            "    sys.exit(1)\n"
-            "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': 'recovered ok'}), flush=True)\n"
-            "print(json.dumps({'type': 'result', 'status': 'success', 'stats': {'total_tokens': 42}}), flush=True)\n",
-            encoding="utf-8",
-        )
-        fake.chmod(0o755)
-        env = {**os.environ, "AETHER_GEMINI": str(fake), "AETHER_GEMINI_RETRY_DELAYS": "0.01,0.02", "AETHER_BUDGET": "", "AETHER_WORKSPACE_TRUSTED": "1"}
-        p = subprocess.run(
-            [sys.executable, str(ag_path)],
-            input=json.dumps({"prompt": "do work", "cwd": str(tmp)}) + "\n",
-            capture_output=True, text=True, env=env, timeout=10,
-        )
-        self.assertEqual(p.returncode, 0, p.stderr)
-        events = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
-        self.assertEqual([e["session"] for e in events if "session" in e], ["sid-123"])
-        self.assertTrue(any(e.get("step", "").startswith("🔄 ") and "fetch failed" in e["step"] for e in events))
-        done = next(e for e in events if e.get("done"))
-        self.assertEqual((done["reply"], done["tokens"]), ("recovered ok", 42))
-        calls = [json.loads(x) for x in args_log.read_text().splitlines()]
-        self.assertEqual(len(calls), 2)
-        self.assertNotIn("--resume", calls[0])
-        self.assertIn("--resume", calls[1])
-        self.assertEqual(calls[1][calls[1].index("--resume") + 1], "sid-123")
-
-    def _run_fake(self, first_failure: str, start: dict):
-        """A fake gemini that fails its first run with first_failure on stderr, then succeeds. → (events, argv of each run)"""
-        import subprocess
-        import sys
-        ag_path = PRIVATE / "agent/gemini-argon/agent.py"
-        tmp = Path(tempfile.mkdtemp())
-        state_file, args_log, fake = tmp / "count.txt", tmp / "args.jsonl", tmp / "fake_gemini.py"
-        fake.write_text(
-            f"#!{sys.executable}\n"
-            "import json, pathlib, sys\n"
-            f"sf = pathlib.Path({str(state_file)!r})\n"
-            f"af = pathlib.Path({str(args_log)!r})\n"
-            "n = int(sf.read_text()) if sf.exists() else 0\n"
-            "sf.write_text(str(n + 1))\n"
-            "with af.open('a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-            "if n == 0:\n"
-            f"    sys.stderr.write({first_failure!r} + '\\n')\n"
-            "    sys.exit(1)\n"
-            "print(json.dumps({'type': 'init', 'session_id': 'sid-new'}), flush=True)\n"
-            "print(json.dumps({'type': 'message', 'role': 'assistant', 'content': 'ok'}), flush=True)\n"
-            "print(json.dumps({'type': 'result', 'status': 'success', 'stats': {'total_tokens': 1}}), flush=True)\n",
-            encoding="utf-8",
-        )
-        fake.chmod(0o755)
-        env = {**os.environ, "AETHER_GEMINI": str(fake), "AETHER_GEMINI_RETRY_DELAYS": "0.01,0.02", "AETHER_BUDGET": "", "AETHER_WORKSPACE_TRUSTED": "1"}
-        p = subprocess.run([sys.executable, str(ag_path)], input=json.dumps({**start, "cwd": str(tmp)}) + "\n",
-                           capture_output=True, text=True, env=env, timeout=10)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        events = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
-        return events, [json.loads(x) for x in args_log.read_text().splitlines()]
-
-    def test_retries_a_terminated_stream(self):
-        events, calls = self._run_fake("[API Error: terminated]", {"prompt": "do work", "session": "sid-old"})
-        self.assertTrue(any(e.get("step", "").startswith("🔄 ") and "API Error: terminated" in e["step"] for e in events))
-        self.assertTrue(next(e for e in events if e.get("done")))
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1][calls[1].index("--resume") + 1], "sid-old")   # the same conversation goes on
-
-    def test_a_missing_session_starts_a_new_one_with_the_rules(self):
-        events, calls = self._run_fake("Error resuming session: No previous sessions found for this project.",
-                                       {"prompt": "do work", "session": "sid-gone"})
-        self.assertTrue(any(e.get("step", "").startswith("🆕") for e in events))
-        self.assertEqual(next(e for e in events if e.get("done"))["reply"], "ok")
-        self.assertEqual(len(calls), 2)
-        self.assertIn("--resume", calls[0])
-        self.assertNotIn("--resume", calls[1])
-        prompt = calls[1][calls[1].index("-p") + 1]
-        self.assertTrue(prompt.endswith("do work") and len(prompt) > len("do work"))   # the rules are back in front
-
-
 if __name__ == "__main__":
     unittest.main()
+
+
+ASKING = {**OK, "id": "plan", "label": "Plan", "match": [".plan.md"], "near": True, "ports": [59998], "run": True, "agent_rules": "RULES.md"}
+
+
+def asking_workspace() -> Path:
+    """A workspace with md-preview-like "md", a "plan" preview that asks for near, ports, run and builds on "md" through a link base/ → ../md,
+    and a.plan.md / b.plan.md / c.md to open."""
+    ws = Path(tempfile.mkdtemp()).resolve()
+    md, st = ws / "extensions/preview/md", ws / "extensions/preview/plan"
+    md.mkdir(parents=True)
+    st.mkdir(parents=True)
+    (md / "aether.json").write_text(json.dumps({**OK, "id": "md", "label": "Markdown", "match": [".md"]}))
+    (md / "index.html").write_text("<p>md</p>")
+    (md / "view.js").write_text("window.MD = 1;")
+    (st / "aether.json").write_text(json.dumps(ASKING))
+    (st / "index.html").write_text('<script src="base/view.js"></script><p>state</p>')
+    (st / "RULES.md").write_text("rules")
+    os.symlink("../md", st / "base")
+    (ws / "notes").mkdir()
+    for f in ("notes/a.plan.md", "notes/b.plan.md", "c.md"):
+        (ws / f).write_text("# hi")
+    return ws
+
+
+class Asks(unittest.TestCase):
+    """A preview may ask for what an app may do (near, ports, run); the person allows it per preview or per file (spec/preview.md §1.1)."""
+
+    def setUp(self):
+        self.ws = asking_workspace()
+        self.live = Live(self.ws)
+        self.core = self.live.srv.core
+
+    def tearDown(self):
+        self.live.close()
+
+    def test_manifest_fields(self):
+        bad = lambda m: extensions.check(make(m, ("index.html", "RULES.md")))[1]
+        self.assertEqual(bad(ASKING), [])
+        self.assertEqual(extensions.asks(ASKING), ["near", "ports", "run"])
+        self.assertEqual(extensions.asks(OK), [])
+        for k, v in (("near", "yes"), ("ports", ["59998"]), ("run", 1), ("agent_rules", "nope.md")):
+            self.assertTrue(bad({**ASKING, k: v}), k)
+
+    def test_info_tells_the_shell_what_it_asks(self):
+        p = {x["id"]: x for x in self.live.json("api/info")[1]["previews"]}
+        self.assertEqual(p["plan"]["asks"], ["near", "ports", "run"])
+        self.assertEqual((p["plan"]["ports"], p["plan"]["run"], p["plan"]["near"]), ([59998], True, True))
+        self.assertEqual(p["plan"]["rules"], "extensions/preview/plan/RULES.md")   # the agent reads it in the workspace
+        self.assertEqual((p["md"]["asks"], p["md"]["rules"]), ([], ""))
+        self.assertEqual(self.live.json("api/info")[1]["grants"], {})
+
+    def test_a_link_into_another_preview_is_served_and_inlined(self):
+        code, _, body = self.live.call("x/plan/index.html")
+        self.assertEqual(code, 200)
+        self.assertIn(b"window.MD = 1;", body)   # base/view.js inlined from md's folder
+        self.assertEqual(self.live.call("x/plan/base/view.js")[0], 200)
+        self.assertEqual(self.live.call("x/plan/base/../../../../notes/a.plan.md")[0], 403)
+        out = self.ws / "outside.js"
+        out.write_text("x")
+        os.symlink("../../../outside.js", self.ws / "extensions/preview/plan/out.js")   # a link out of every preview: not served
+        self.assertNotEqual(self.live.call("x/plan/out.js")[0], 200)
+
+    def test_grant_every_file_one_file_and_take_back(self):
+        g = lambda **k: self.core.set_config({"grant": k})["grants"]
+        self.assertFalse(self.core.granted("plan", "notes/a.plan.md"))
+        self.assertEqual(g(id="plan", file="notes/a.plan.md", on=True), {"plan": {"files": [str(self.ws / "notes/a.plan.md")]}})
+        self.assertTrue(self.core.granted("plan", "notes/a.plan.md"))
+        self.assertFalse(self.core.granted("plan", "notes/b.plan.md"))
+        self.assertEqual(json.loads((self.live.data / "config.json").read_text())["grants"], {"plan": {"files": [str(self.ws / "notes/a.plan.md")]}})
+        self.assertEqual(g(id="plan", file=str(self.ws / "notes/a.plan.md"), on=False), {})   # ⚙ takes back by the absolute path it lists
+        self.assertEqual(g(id="plan", on=True), {"plan": {"all": True}})
+        self.assertTrue(self.core.granted("plan", "notes/b.plan.md"))
+        self.assertEqual(self.live.json("api/info")[1]["grants"], {"plan": {"all": True}})
+        self.assertEqual(g(id="plan", on=False), {})
+        self.assertFalse(self.core.granted("plan", "notes/b.plan.md"))
+
+    def test_only_real_grants(self):
+        for k in ({"id": "md", "on": True}, {"id": "nobody", "on": True}, {"id": "plan", "file": "nope.plan.md", "on": True},
+                  {"id": "plan", "file": "../x", "on": True}, {"id": "plan", "on": "yes"}, {"id": 1, "on": True}):
+            with self.assertRaises(Exception, msg=k):
+                self.core.set_config({"grant": k})
+        self.assertEqual(self.core.grants(), {})
+
+    def test_an_agent_cannot_grant(self):
+        """Only the page in a person's browser: a curl with X-Aether (no Sec-Fetch-Site, which a page cannot fake) or an agent's token is refused."""
+        for h in ({}, {"Origin": f"http://127.0.0.1:{self.live.port}"}, {"Authorization": "Bearer x"}):
+            code, r = self.live.json("api/config", {"grant": {"id": "plan", "on": True}}, h)
+            self.assertEqual(code, 403, h)
+            self.assertIn("Only a person", r["error"])
+        self.assertEqual(self.core.grants(), {})
+        self.assertEqual(self.live.json("api/config", {"open_with": {".md": "md"}})[0], 200)   # other choices stay as they were
+
+    def test_port_relay_needs_the_grant(self):
+        h = {"X-Aether": "1", "X-Aether-Preview": "plan", "X-Aether-File": "notes/a.plan.md"}
+        self.assertEqual(self.live.call("api/port/59998/ping", headers=h)[0], 403)   # not allowed yet
+        self.core.set_config({"grant": {"id": "plan", "file": "notes/a.plan.md", "on": True}})
+        self.assertEqual(self.live.call("api/port/59998/ping", headers=h)[0], 502)   # allowed: relayed (nothing answers there)
+        self.assertEqual(self.live.call("api/port/59999/ping", headers=h)[0], 403)   # a port it did not name
+        self.assertEqual(self.live.call("api/port/59998/ping", headers={**h, "X-Aether-File": "notes/b.plan.md"})[0], 403)

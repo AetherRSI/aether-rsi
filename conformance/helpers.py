@@ -20,6 +20,7 @@ from aether.server import serve_in_thread, source_checkout  # noqa: E402
 
 _DATA = Path(os.environ.get("AETHER_DATA") or Path.home() / ".aether-rsi")
 MACHINE_EXT = _settings.Settings(_settings.where(REPO, _DATA, source_checkout())).get()[0]["extensions"]   # where samples may be found
+os.environ.setdefault("AETHER_REPO_CHECK", "0")   # no check loop in the cores under test: run from a git clone, it would fetch the core's own upstream
 os.environ["AETHER_SETTINGS"] = str(Path(tempfile.mkdtemp(prefix="aether-settings-")) / "settings.json")   # no file: the cores under test never read this machine's settings.json
 
 
@@ -37,24 +38,8 @@ def samples():
     return ws
 
 
-def private_extensions():
-    """The extensions/ folder outside this repo that holds the non-sample extensions (gemini-argon …): AETHER_SAMPLES, else the
-    workspace saved in the data folder's config.json, else the folder holding an extensions/ listed in this machine's settings.json.
-    None when nothing has them."""
-    try:
-        saved = json.loads((_DATA / "config.json").read_text()).get("workspace")
-    except (OSError, ValueError):
-        saved = None
-    for c in (os.environ.get("AETHER_SAMPLES"), saved, *(e.parent for e in MACHINE_EXT if e.name == "extensions")):
-        if c and (Path(c) / "extensions/agent/gemini-argon/aether.json").is_file():
-            return (Path(c) / "extensions").resolve()
-    return None
-
-
 SAMPLES = samples()
-PRIVATE = private_extensions()
 NO_SAMPLES = "this checkout has no aether/sample_project"
-NO_PRIVATE = "no extensions/ with gemini-argon (set AETHER_SAMPLES)"
 
 
 def free_port() -> int:
@@ -96,11 +81,13 @@ class Live:
         code, _, raw = self.call(path, body, headers)
         return code, json.loads(raw)
 
-    def wait_job(self, jid, states=("done", "failed", "stopped"), task=None, limit=15):
+    def wait_job(self, jid, states=("done", "failed", "stopped"), task=None, limit=15, lines=False):
+        """lines: also wait for the agent's first line ―― "running" comes a moment before the agent writes one (a test that read lines[0]
+        at once failed now and then)."""
         end = time.time() + limit
         while time.time() < end:
             j = next(x for x in self.json(f"api/jobs{'?task=' + task if task else ''}")[1]["jobs"] if x["id"] == jid)
-            if j["state"] in states:
+            if j["state"] in states and (j["lines"] or not lines):
                 return j
             time.sleep(0.1)
         raise AssertionError(f"job {jid} stayed {j['state']}")

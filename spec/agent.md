@@ -8,25 +8,28 @@ kind has: [custom.md](custom.md#extensions). Other kinds: [👁 Preview](preview
 ```
 
 ```text
-stdin  ← {"type":"start","prompt":"…","session":null,"cwd":"…","protect":[…]}   then  {"type":"inject","text":"…"}
+stdin  ← {"type":"start","prompt":"…","session":null,"cwd":"…","protect":[…],"variant"?:"fast"}   then  {"type":"inject","text":"…"}
 stdout → {"step":"📖 reading"}  {"session":"abc"}  {"done":true,"reply":"…"}   or  {"error":"…"}
 ```
 
 `extensions/agent/echo-agent/agent.py` is the whole protocol in 60 lines;
-`claude-code/agent.py` puts Claude Code behind it, and
-`gemini-argon/agent.py` Gemini CLI (`protect` becomes an admin policy that denies `write_file`/`replace`).
+`gemini/agent.py` calls the Gemini API itself (its own tools, standard library only),
+and `claude-code/agent.py` puts Claude Code behind it.
 
-Pick **Echo** to try everything without an LLM. **Claude Code** needs `claude` on the PATH (or `AETHER_CLAUDE=/path/to/claude`); it also
-ships as a spare in `aether/fallback/`, and that one is **for Vertex AI only**: it needs the path of a service-account key in
-`settings.json` `vertex` (how to get one: [its README](../aether/fallback/agent/claude-code/README.md)). **Gemini Argon** needs `gemini` (Gemini CLI) signed in — or `AETHER_GEMINI=/path/to/gemini`; the model is `gemini-4-argon` (`AETHER_GEMINI_MODEL`).
+Pick **Echo** to try everything without an LLM. **Gemini (AI Studio)** ships as a spare in `aether/fallback/` and needs only
+`GEMINI_API_KEY`, a free key from Google AI Studio included; the free tier serves `gemini-3.8-flash`, a light model
+([its README](../aether/fallback/agent/gemini/README.md)). For a stronger model, **Claude Code** runs **on Vertex AI** with the path of a
+service-account key in `settings.json` `vertex` (how to get one: [the Claude Code README](../aether/fallback/agent/claude-code/README.md)):
+It (Claude Opus 5.5; `AETHER_CLAUDE_MODEL` picks another) ships as a spare too and needs `claude` on the PATH (or
+`AETHER_CLAUDE=/path/to/claude`).
 Only a folder the person trusts runs its own `extensions/` agents, and only there do Claude Code and Gemini CLI start with the folder's
 own settings, hooks and MCP servers ([custom.md](custom.md#safe-by-default)).
 
 🎙 **Voice** (`"audio": true`, §4.2): the shell shows a mic beside Send. It sends ③ as a new message (or, with ↪ on a running job,
 opens the mic into it); the core carries PCM16 both ways over a WebSocket (`aether/voice.py`, a single-use ticket from a POST) and the
 agent's stdin/stdout (`{"type":"audio","data"}` in · `{"audio"}` `{"heard"}` `{"said"}` `{"interrupted"}` out). What was said stays as
-🎙 / 🔊 steps. `echo-agent` plays your voice back; `gemini-live/agent.py` talks through Gemini Live (`gemini-3.8-live`, Vertex
-us-central1) and hands the work to the other agents without stopping the conversation.
+🎙 / 🔊 steps. `echo-agent` plays your voice back; a live-voice agent can talk and hand the work to the other agents
+without stopping the conversation.
 
 📨 **Dispatch** (`"dispatch": true`, §4.3): the agent gets `AETHER_API` + `AETHER_TOKEN` (this job only) and sends to other agents
 through `/api/send` with `Authorization: Bearer`, so what it hands on is a task of its own in 📋 Tasks (queue, conflict check and lock
@@ -42,8 +45,11 @@ as for the person; no chains, 20 sends per job). 🖱 **The screen** (§4.4): wh
 | `inject` | `true` if the agent accepts more text while running (default false) |
 | `audio` | `true` if the agent takes the person's voice while it runs (§4.2; default false). The shell then offers 🎙 |
 | `dispatch` | `true` if the agent may send messages to other agents through the core while it runs (§4.3; default false) |
+| `rate` | `true` if the agent learns from the person's 👎: every reply it ends gets the button, not only one that offers ⏫ (default false) |
 | `guard` | `true` if the agent honours `protect` (§4). A locked core does not run agents without it ([custom.md §6](custom.md#6-lock)) |
 | `icon` | A `.svg` or `.png` file inside the folder (up to 64 KB). The UI shows it in place of `label` where room is short (the label stays as the tooltip) |
+| `variants` | One agent, several settings: `[{"id": "fast", "label": "Fast", "env": {"MY_MODEL": "…"}}]`. Send ▾ lists them under the agent; the one picked is kept per agent (config.json `variant`), stored with each job, added to its environment and named in `start` as `"variant"`. `"default": true` on one = what runs when nothing is picked (Send ▾ then has no Default row of its own). ⚙ Settings › Agents (settings.json `agents`) adds more on one machine. E.g. `{"MY_MODEL": "a-larger-model"}` <br>`"icon"` (a Material icon's name, e.g. `"Speed"`) or `"mark"` (up to 2 characters where no icon fits, e.g. a chemical symbol `"Ne"`) on a variant: drawn after the agent's logo on Send while it is picked, and before its row in Send ▾, so the pick reads without words |
+| `axes` | Several choices crossed, instead of `variants`: `[{"id": "model", "label": "Model", "default": "b", "options": [{"id": "a", "label": "A", "env": {…}}, …]}, {"id": "effort", …}]`. Every combination is a variant (id `a.high`, label `A · High`, the options' env merged; the axes' defaults = the default). Send ▾ shows one list per axis. Option ids have no `.`; up to 200 combinations. An option takes `icon` / `mark` as a variant does: Send shows one per axis (e.g. the model's symbol, then the effort's signal bars) |
 
 ## 4. Agents
 
@@ -73,6 +79,7 @@ agent → core (stdout):
 {"step": "📖 README.md"}
 {"step": "💻 cd /abs/path; sed -n 1,40p a.md; grep -n …", "full": "the whole command"}
 {"session": "id"}
+{"title": "…"}
 {"done": true, "reply": "…", "cost": 0.012}
 {"error": "…"}
 ```
@@ -81,10 +88,24 @@ agent → core (stdout):
   ends with a line asking the agent to read it (one rules file for every agent, whatever file its own tool reads).
 - `step` is one short line per thing the agent does. If the line cuts a longer text, `full` may carry all of it (up to 20,000 characters): the shell ends the line with … and opens the whole text on click.
 - `session` is whatever the agent reported last time for the same task, so a task is one conversation.
+- `title` names the task in 📋 Tasks (up to 80 characters). The core takes it while the task still carries the first line of its first message:
+  one the person renamed, or an earlier `title`, stays. The core asks no model for a heading or for whether a message belongs to its task ――
+  an agent that wants either does it itself (it reads the task through `GET api/jobs?task=$AETHER_TASK` and `GET api/tasks` at `$AETHER_URL`),
+  and asks the person with a reply and buttons before it acts on a message that reads as meant for another task.
 - `inject` arrives only if the manifest says `inject: true`. The core closes stdin after `done`; text arriving later becomes the next job of the same task.
 - `protect` lists folders the agent must not write to (empty when the core is unlocked). Agents declare `guard: true` to say they enforce it.
 - Stop = the core sends SIGTERM (then SIGKILL) to the process group.
 - Exit without `done`, or any `error` → the job fails with that message (or the tail of stderr).
+- `done` may offer buttons under the reply: `"actions": [{"label": "…", "icon": "MaterialIconName", "tip": "…", "send": "…", "task": "…", "open": "https://…", "copy": "…"}]`
+  (up to 6; each needs a label and one of send · open · copy). On click the shell copies `copy` to the clipboard, opens `open` in a new tab and
+  sends `send` as the person's next message of the same task to the same agent, in that order ―― or, with `task`, to that task (its id; `"new"`:
+  a new task). Only the person's click does any of it.
+- An agent with `inject: true` may also offer buttons while it runs: a line `{"actions": [...]}` (same shape) shows them under the running job,
+  and a click sends `send` into the job as an `inject`. They sit beside 📎 and ⏹, so one with a known `icon` shows the icon only (`label` and `tip` on hover). A later `actions` line replaces them (`[]` takes them away); `done` replaces them with
+  its own (none: no buttons); a failed or stopped job keeps none.
+- A task marked done carries the person's reason in `outcome` (`good` 👍 · `bad` 👎 · `done` · `cancelled` · `duplicate`, `''` when not said):
+  an agent that learns from results reads it from `GET api/tasks?all=1`. Sending to the task again clears it, so each reason given also
+  stays as a line in `GET api/marks` (`{ts, task, job, outcome}`, `job` = the task's latest job then); `good` / `bad` come only from a person.
 
 #### 4.2 Voice (`audio: true`)
 
